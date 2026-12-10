@@ -1485,6 +1485,17 @@ task.spawn(function()
 							end)
 							task.wait(1.2)
 							return
+						elseif qid == "alien_soldier_missions_3" then
+							S.questStatus = "Launching mission: Corner the General..."
+							pcall(function()
+								Network.Lobby_SetChosenMission:FireServer("alien_corner")
+							end)
+							task.wait(0.6)
+							pcall(function()
+								Network.Lobby_SetReady:FireServer(true, 1)
+							end)
+							task.wait(4)
+							return
 						elseif qid == "alien_soldier_missions_4" or qid == "pirate_captain_missions_4" then
 							table.insert(manualNotes, qid .. " (Boss: use [03] Boss Farm)")
 						elseif qid == "alien_researcher_quests_3" then
@@ -1493,11 +1504,44 @@ task.spawn(function()
 						elseif qid == "pirate_captain_missions_1" then
 							runQuestCombat(root.Position, nil, "Captain: Marine Patrols")
 							return
+						elseif qid == "pirate_captain_missions_2" then
+							S.questStatus = "Launching mission: The Stockade Keys..."
+							pcall(function()
+								Network.Lobby_SetChosenMission:FireServer("pirate_lieutenant")
+							end)
+							task.wait(0.6)
+							pcall(function()
+								Network.Lobby_SetReady:FireServer(true, 1)
+							end)
+							task.wait(4)
+							return
+						elseif qid == "pirate_captain_missions_3" then
+							S.questStatus = "Launching mission: Jailbreak..."
+							pcall(function()
+								Network.Lobby_SetChosenMission:FireServer("pirate_jailbreak")
+							end)
+							task.wait(0.6)
+							pcall(function()
+								Network.Lobby_SetReady:FireServer(true, 1)
+							end)
+							task.wait(4)
+							return
 						elseif qid == "bounty_hunter_quests_1" then
 							runQuestCombat(root.Position, "Post", "Bounty Hunter: Strung Up")
 							return
 						elseif qid == "bounty_hunter_quests_2" then
 							runQuestCombat(root.Position, "Officer", "Bounty Hunter: Officer Hunt")
+							return
+						elseif qid == "pirate_hunter_missions_2" then
+							S.questStatus = "Launching mission: The Dig..."
+							pcall(function()
+								Network.Lobby_SetChosenMission:FireServer("pirate_cove")
+							end)
+							task.wait(0.6)
+							pcall(function()
+								Network.Lobby_SetReady:FireServer(true, 1)
+							end)
+							task.wait(4)
 							return
 						else
 							table.insert(manualNotes, qid .. " (other place / manual)")

@@ -105,6 +105,8 @@ local S = {
 	bossKills = 0,
 
 	autoQuest = false,
+	questWorld = "pirate",
+	questLine = "All", -- "All" (in order) or specific line.id
 	questMoveType = "Walk", -- Walk | Tween Teleport
 	questStatus = "Off",
 
@@ -1199,18 +1201,19 @@ end)
 
 local questState = { target = nil, orderedAt = 0, walking = false }
 
-local function world1ProgressText()
+local function questWorldProgressText()
 	local ok, ctx = pcall(Fusion.peek, QuestContext)
 	if not ok or type(ctx) ~= "table" then
-		return "Scout ?/2  |  Defender ?/4  |  Researcher ?/3"
+		return "Quest progress: loading..."
 	end
+	local w = S.questWorld or currentWorld() or "alien"
+	local lines = QuestLogic.worldLinesHere(w, ctx) or {}
 	local c = ctx.claimedQuestlines or {}
-	return string.format(
-		"Scout %d/2  |  Defender %d/4  |  Researcher %d/3",
-		c.alien_scout_missions or 0,
-		c.alien_soldier_missions or 0,
-		c.alien_researcher_quests or 0
-	)
+	local parts = {}
+	for _, line in ipairs(lines) do
+		table.insert(parts, string.format("%s %d/%d", line.displayName or line.id, c[line.id] or 0, #line.quests))
+	end
+	return #parts > 0 and table.concat(parts, "  |  ") or ("No quests in " .. tostring(w))
 end
 
 local function pickQuestPack(rootPos, filterName)
@@ -1334,12 +1337,17 @@ task.spawn(function()
 				return
 			end
 
-			if currentWorld() ~= "alien" then
+			local targetWorld = S.questWorld or currentWorld() or "alien"
+			if currentWorld() ~= targetWorld then
 				if questState.walking then
 					Walker.stop()
 					questState.walking = false
 				end
-				S.questStatus = "Go to World 1 (alien) for World 1 Auto Quest"
+				S.questStatus = "Traveling to " .. targetWorld .. "..."
+				pcall(function()
+					Network.Overworld_Travel:InvokeServer(targetWorld)
+				end)
+				task.wait(2.5)
 				return
 			end
 			if LocalPlayer:GetAttribute("OverworldCombatState") == "down" then
@@ -1353,11 +1361,14 @@ task.spawn(function()
 			end
 
 			local ctx = Fusion.peek(QuestContext)
-			local lines = QuestLogic.worldLinesHere("alien", ctx) or {}
+			local lines = QuestLogic.worldLinesHere(targetWorld, ctx) or {}
 			local claimedMap = ctx.claimedQuestlines or {}
 			local manualNotes = {}
 
 			for _, line in ipairs(lines) do
+				if S.questLine ~= "All" and line.id ~= S.questLine then
+					continue
+				end
 				local claimed = claimedMap[line.id] or 0
 				if claimed < #line.quests then
 					local qid = line.quests[claimed + 1]
@@ -1391,6 +1402,7 @@ task.spawn(function()
 						end
 						return
 					elseif st == "in_progress" then
+						-- World 1 (alien)
 						if qid == "alien_scout_missions_2" then
 							runQuestCombat(root.Position, nil, "Scout: Defeat 5 aliens")
 							return
@@ -1420,8 +1432,6 @@ task.spawn(function()
 							end)
 							task.wait(1.2)
 							return
-						elseif qid == "alien_soldier_missions_3" then
-							table.insert(manualNotes, "Defender: Corner the General (mission run)")
 						elseif qid == "alien_soldier_missions_4" then
 							if questState.walking then
 								Walker.stop()
@@ -1456,8 +1466,38 @@ task.spawn(function()
 							return
 						elseif qid == "alien_researcher_quests_3" then
 							-- Evolution skipped by user preference
+						-- World 2 (pirate)
+						elseif qid == "pirate_captain_missions_1" then
+							runQuestCombat(root.Position, nil, "Captain: Marine Patrols")
+							return
+						elseif qid == "bounty_hunter_quests_1" then
+							runQuestCombat(root.Position, "Post", "Bounty Hunter: Strung Up")
+							return
+						elseif qid == "bounty_hunter_quests_2" then
+							runQuestCombat(root.Position, "Officer", "Bounty Hunter: Officer Hunt")
+							return
+						elseif qid == "pirate_captain_missions_4" then
+							if questState.walking then
+								Walker.stop()
+								questState.walking = false
+							end
+							S.questStatus = "Pirate Boss: Warping to gate & challenging..."
+							if not Fusion.peek(HubWarpService.Busy) then
+								pcall(HubWarpService.Warp, "gate:pirate")
+								local wEnd = os.clock() + 8
+								while not stopped and S.autoQuest and Fusion.peek(HubWarpService.Busy) and os.clock() < wEnd do
+									task.wait(0.25)
+								end
+							end
+							if S.autoQuest and not stopped then
+								pcall(function()
+									Network.ChallengeBoss:InvokeServer("pirate")
+								end)
+								task.wait(5)
+							end
+							return
 						else
-							table.insert(manualNotes, qid .. " (manual)")
+							table.insert(manualNotes, qid .. " (mission/manual)")
 						end
 					end
 				end
@@ -1470,7 +1510,7 @@ task.spawn(function()
 			if #manualNotes > 0 then
 				S.questStatus = "Overworld done! Remaining: " .. table.concat(manualNotes, " | ")
 			else
-				S.questStatus = "World 1 quests complete!"
+				S.questStatus = targetWorld .. " quests complete!"
 			end
 		end)
 		if not ok then
@@ -1506,7 +1546,7 @@ local T = {
 
 local HttpService = game:GetService("HttpService")
 local CONFIG_FILE = "ACX_hub_config.json"
-local Settings = { hideKey = "RightShift", autoQuest = false, questMoveType = "Walk", bossFarm = false, bossWorld = "alien", bossMoveType = "Walk" } -- LeftShift is the game's Sprint
+local Settings = { hideKey = "RightShift", autoQuest = false, questWorld = "pirate", questLine = "All", questMoveType = "Walk", bossFarm = false, bossWorld = "alien", bossMoveType = "Walk" } -- LeftShift is the game's Sprint
 
 pcall(function()
 	if isfile and isfile(CONFIG_FILE) then
@@ -1539,6 +1579,12 @@ if type(Settings.bossWorld) == "string" and Settings.bossWorld ~= "" then
 end
 if Settings.bossMoveType == "Walk" or Settings.bossMoveType == "Tween Teleport" then
 	S.bossMoveType = Settings.bossMoveType
+end
+if type(Settings.questWorld) == "string" and Settings.questWorld ~= "" then
+	S.questWorld = Settings.questWorld
+end
+if type(Settings.questLine) == "string" and Settings.questLine ~= "" then
+	S.questLine = Settings.questLine
 end
 if Settings.questMoveType == "Walk" or Settings.questMoveType == "Tween Teleport" then
 	S.questMoveType = Settings.questMoveType
@@ -2438,7 +2484,7 @@ info(farmPage, function()
 end)
 
 section(farmPage, "Auto Quest")
-toggle(farmPage, "Auto Quest (World 1 — in order)", function()
+toggle(farmPage, "Auto Quest", function()
 	return S.autoQuest
 end, function(v)
 	S.autoQuest = v
@@ -2452,6 +2498,70 @@ end, function(v)
 	end
 	saveSettings()
 end)
+dropList(farmPage, function()
+	return 'Quest World: <font color="#FF2A3D">' .. tostring(S.questWorld) .. "</font>"
+end, function()
+	local items = {}
+	local worlds = (OverworldMode.getReleasedWorldIds and OverworldMode.getReleasedWorldIds()) or { "alien", "pirate", "ninja", "city", "ant" }
+	for _, w in ipairs(worlds) do
+		table.insert(items, {
+			text = w,
+			right = w == "alien" and "World 1" or (w == "pirate" and "World 2" or ""),
+			isOn = function()
+				return S.questWorld == w
+			end,
+			onClick = function()
+				S.questWorld = w
+				S.questLine = "All"
+				Settings.questWorld = w
+				Settings.questLine = "All"
+				saveSettings()
+			end,
+		})
+	end
+	return items
+end, nil, true)
+dropList(farmPage, function()
+	local label = S.questLine == "All" and "All (in order)" or tostring(S.questLine)
+	return 'Quest Mission: <font color="#FF2A3D">' .. label .. "</font>"
+end, function()
+	local items = {
+		{
+			text = "All (in order)",
+			right = "NPCs in order",
+			isOn = function()
+				return S.questLine == "All"
+			end,
+			onClick = function()
+				S.questLine = "All"
+				Settings.questLine = "All"
+				saveSettings()
+			end,
+		},
+	}
+	local ok, ctx = pcall(Fusion.peek, QuestContext)
+	if ok and type(ctx) == "table" then
+		local lines = QuestLogic.worldLinesHere(S.questWorld or "alien", ctx) or {}
+		local c = ctx.claimedQuestlines or {}
+		for _, line in ipairs(lines) do
+			table.insert(items, {
+				text = line.displayName or line.id,
+				right = string.format("%d/%d", c[line.id] or 0, #line.quests),
+				isOn = function()
+					return S.questLine == line.id
+				end,
+				onClick = function()
+					S.questLine = line.id
+					Settings.questLine = line.id
+					saveSettings()
+				end,
+			})
+		end
+	end
+	return items
+end, function()
+	return tostring(S.questWorld)
+end, true)
 dropList(farmPage, function()
 	return 'Quest Move Type: <font color="#FF2A3D">' .. S.questMoveType .. "</font>"
 end, function()
@@ -2476,7 +2586,7 @@ info(farmPage, function()
 	return string.format("QUEST :: %s", S.questStatus)
 end)
 info(farmPage, function()
-	return world1ProgressText()
+	return questWorldProgressText()
 end)
 
 -- Auto Star

@@ -3610,11 +3610,14 @@ do
 	for _, tid in ipairs(TraitDefs.ids()) do
 		local d = TraitDefs.tryGet and TraitDefs.tryGet(tid)
 		if d and not d.retired then
+			local rar = d.rarity or "Common"
+			local dispRar = (RarityConfig.getDisplayName and RarityConfig.getDisplayName(rar)) or rar
 			table.insert(allTraitList, {
 				id = tid,
 				name = d.displayName or tid,
-				rarity = d.rarity or "Common",
-				rank = (RarityConfig.getRank and RarityConfig.getRank(d.rarity)) or 0,
+				rarity = rar,
+				rarityDisplay = dispRar,
+				rank = (RarityConfig.getRank and RarityConfig.getRank(rar)) or 0,
 			})
 		end
 	end
@@ -3622,7 +3625,7 @@ do
 		if a.rank ~= b.rank then
 			return a.rank > b.rank
 		end
-		return a.name < b.name
+		return string.lower(a.name) < string.lower(b.name)
 	end)
 end
 
@@ -3637,10 +3640,45 @@ dropList(traitPage, function()
 	return 'Target Traits: <font color="#FF2A3D">' .. txt .. "</font>"
 end, function()
 	local items = {}
+	local lastCat = nil
 	for _, t in ipairs(allTraitList) do
+		if t.rarityDisplay ~= lastCat then
+			lastCat = t.rarityDisplay
+			local catRar = t.rarity
+			table.insert(items, {
+				text = '<font color="#FF2A3D"><b>── ' .. string.upper(lastCat) .. " ──</b></font>",
+				right = "toggle all",
+				isOn = function()
+					local any = false
+					for _, x in ipairs(allTraitList) do
+						if x.rarity == catRar then
+							any = true
+							if not S.targetTraits[x.id] then
+								return false
+							end
+						end
+					end
+					return any
+				end,
+				onClick = function()
+					local allOn = true
+					for _, x in ipairs(allTraitList) do
+						if x.rarity == catRar and not S.targetTraits[x.id] then
+							allOn = false
+							break
+						end
+					end
+					for _, x in ipairs(allTraitList) do
+						if x.rarity == catRar then
+							S.targetTraits[x.id] = (not allOn) or nil
+						end
+					end
+				end,
+			})
+		end
 		table.insert(items, {
 			text = t.name,
-			right = t.rarity,
+			right = t.rarityDisplay,
 			isOn = function()
 				return S.targetTraits[t.id] == true
 			end,

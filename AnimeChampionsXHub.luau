@@ -1469,22 +1469,18 @@ if Settings.questMoveType == "Walk" or Settings.questMoveType == "Tween Teleport
 end
 
 local qot = queue_on_teleport or (syn and syn.queue_on_teleport)
-if qot and not genv.ACX_Hub_TeleportHooked then
-	genv.ACX_Hub_TeleportHooked = true
-	pcall(function()
-		LocalPlayer.OnTeleport:Connect(function(state)
-			if state == Enum.TeleportState.Started then
-				pcall(qot, [[
-					task.wait(1.5)
-					if isfile and isfile("AnimeChampionsXHub.luau") then
-						loadstring(readfile("AnimeChampionsXHub.luau"))()
-					else
-						loadstring(game:HttpGet("https://raw.githubusercontent.com/HelloWorld-Boop666/PlayerGang/main/Loader.luau"))()
-					end
-				]])
+if qot and not genv.ACX_Hub_TeleportQueued then
+	genv.ACX_Hub_TeleportQueued = true
+	pcall(qot, [[
+		task.wait(1.5)
+		pcall(function()
+			if isfile and isfile("AnimeChampionsXHub.luau") then
+				loadstring(readfile("AnimeChampionsXHub.luau"))()
+			else
+				loadstring(game:HttpGet("https://raw.githubusercontent.com/HelloWorld-Boop666/PlayerGang/main/Loader.luau"))()
 			end
 		end)
-	end)
+	]])
 end
 
 local bindingKey = false -- true while the Config page waits for a key press

@@ -120,7 +120,7 @@ local S = {
 	starPulls = 0,
 	starChamps = 0,
 	starAutoDismantle = false,
-	starKeepShinies = true,
+	starKeepShinyRarities = { Legendary = true, Mythic = true, Secret = true },
 	starDismantleRarities = { Rare = true, Epic = true },
 	starDismantled = 0,
 	starDismantleStatus = "Off",
@@ -327,7 +327,8 @@ task.spawn(function()
 					if type(uid) == "string" and not eq[uid] and not entry.dismantled and cid then
 						local def = CharacterDefs.get and CharacterDefs.get(cid)
 						local rar = def and def.rarity
-						if rar and S.starDismantleRarities[rar] and (not S.starKeepShinies or not isShiny) then
+						local keepThisShiny = isShiny and S.starKeepShinyRarities[rar] == true
+						if rar and S.starDismantleRarities[rar] and not keepThisShiny then
 							table.insert(toDismantle, uid)
 						end
 					end
@@ -2703,11 +2704,31 @@ end, function(v)
 		S.starDismantleStatus = "Off"
 	end
 end)
-toggle(starPage, "Keep Shinies", function()
-	return S.starKeepShinies
-end, function(v)
-	S.starKeepShinies = v
-end)
+dropList(starPage, function()
+	local picked = {}
+	for _, r in ipairs({ "Rare", "Epic", "Legendary", "Mythic", "Secret" }) do
+		if S.starKeepShinyRarities[r] then
+			table.insert(picked, r)
+		end
+	end
+	local txt = #picked == 0 and "None (dismantle all shinies)" or table.concat(picked, ", ")
+	return 'Keep Shiny Rarities: <font color="#FF2A3D">' .. txt .. "</font>"
+end, function()
+	local items = {}
+	for _, r in ipairs({ "Rare", "Epic", "Legendary", "Mythic", "Secret" }) do
+		table.insert(items, {
+			text = r .. " Shiny",
+			right = S.starKeepShinyRarities[r] and "keep" or "dismantle",
+			isOn = function()
+				return S.starKeepShinyRarities[r] == true
+			end,
+			onClick = function()
+				S.starKeepShinyRarities[r] = not S.starKeepShinyRarities[r] or nil
+			end,
+		})
+	end
+	return items
+end, nil, false)
 dropList(starPage, function()
 	local picked = {}
 	for _, r in ipairs({ "Rare", "Epic", "Legendary", "Mythic" }) do

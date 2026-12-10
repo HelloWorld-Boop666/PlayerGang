@@ -158,8 +158,10 @@ end
 task.spawn(function()
 	while not stopped do
 		-- during Auto Farm, Farm Radius, Boss Farm, Auto Quest, or One-Shot Run the ults are always on while fighting
+		-- (suppressed only during basic_attack_kill quests like ninja_fire_missions_2)
 		local inRun = ReplicatedStorage:FindFirstChild("GamemodeState") ~= nil
-		local farmFight = (S.autoFarm or S.farmRadius or S.bossFarm or S.autoQuest or S.oneShotRun) and (inRun or LocalPlayer:GetAttribute("OverworldCombatState") == "in")
+		local questWantsUlt = S.autoQuest and not (questState and questState.suppressUlt)
+		local farmFight = (S.autoFarm or S.farmRadius or S.bossFarm or questWantsUlt or S.oneShotRun) and (inRun or LocalPlayer:GetAttribute("OverworldCombatState") == "in")
 		if S.autoUlt or farmFight then
 			local roster = equippedUids()
 			local readyCount = 0
@@ -1269,8 +1271,96 @@ end)
 -- Steps requiring instanced runs/boss/evolution are reported cleanly while continuing other lines.
 ---------------------------------------------------------------------------------------------------
 
-local questState = { target = nil, orderedAt = 0, walking = false, acceptBlocked = {}, clearedAt = 0, foundItems = {} }
+local questState = { target = nil, orderedAt = 0, walking = false, acceptBlocked = {}, clearedAt = 0, foundItems = {}, suppressUlt = false }
 local questVisuals = {} -- [Instance] = { hl = Highlight, bb = BillboardGui, lbl = TextLabel }
+
+local function ensureElementEquipped(elementName)
+	local champs = Fusion.peek(DataService.Fusion.Champions) or {}
+	local roster = equippedUids()
+	for _, uid in ipairs(roster) do
+		local c = champs[uid]
+		local def = c and CharacterDefs.get and CharacterDefs.get(c.id)
+		if def and def.element == elementName then
+			return true
+		end
+	end
+	-- Find a champion in inventory with the required element and swap into last slot
+	local candidateUid
+	for uid, c in pairs(champs) do
+		local def = type(c) == "table" and CharacterDefs.get and CharacterDefs.get(c.id)
+		if def and def.element == elementName then
+			candidateUid = uid
+			break
+		end
+	end
+	if not candidateUid then
+		return false
+	end
+	local newRoster = table.clone(roster)
+	if #newRoster == 0 then
+		newRoster[1] = candidateUid
+	else
+		newRoster[#newRoster] = candidateUid
+	end
+	pcall(function()
+		Network.SetEquippedChampions:FireServer(newRoster)
+	end)
+	task.wait(0.8)
+	return true
+end
+
+local function collectQuestItem(rootPos, idSubstring, label)
+	local idAttr = QuestItems.ID_ATTRIBUTE or "QuestItemId"
+	local bestInst, bestId, bestPos, bestDist, bestPrompt
+	for _, inst in ipairs(CollectionService:GetTagged("QuestItem")) do
+		local itemId = inst:GetAttribute(idAttr)
+		local prompt = inst:FindFirstChildWhichIsA("ProximityPrompt", true)
+		if type(itemId) == "string" and string.find(itemId, idSubstring, 1, true) and prompt and prompt.Enabled then
+			local pos = inst:IsA("Model") and inst:GetPivot().Position or (inst:IsA("BasePart") and inst.Position or nil)
+			if pos then
+				local d = (pos - rootPos).Magnitude
+				if not bestDist or d < bestDist then
+					bestInst, bestId, bestPos, bestDist, bestPrompt = inst, itemId, pos, d, prompt
+				end
+			end
+		end
+	end
+	if bestInst and bestId and bestPos and bestPrompt then
+		if bestDist > 6 then
+			questState.walking = true
+			Walker.step(bestPos, 4, S.questMoveType)
+			S.questStatus = string.format("%s: moving to %s (%.0f studs)", label, bestId, bestDist)
+		else
+			if questState.walking then
+				Walker.stop()
+				questState.walking = false
+			end
+			S.questStatus = label .. ": collecting " .. bestId .. "..."
+			if type(fireproximityprompt) == "function" then
+				pcall(fireproximityprompt, bestPrompt)
+			end
+			task.wait(1.0)
+		end
+	else
+		S.questStatus = label .. ": searching for item..."
+	end
+end
+
+local function launchQuestMission(missionId, label)
+	if questState.walking then
+		Walker.stop()
+		questState.walking = false
+	end
+	S.questStatus = "Launching mission: " .. label .. "..."
+	pcall(function()
+		Network.Lobby_SetChosenMission:FireServer(missionId)
+	end)
+	task.wait(0.6)
+	pcall(function()
+		Network.Lobby_SetReady:FireServer(true, 1)
+	end)
+	task.wait(4)
+end
 
 local function clearQuestVisuals()
 	for inst, v in pairs(questVisuals) do
@@ -1284,7 +1374,8 @@ end
 
 local function updateQuestItemTracker(rootPos)
 	local okCtx, ctx = pcall(Fusion.peek, QuestContext)
-	local active = okCtx and type(ctx) == "table" and ((ctx.questProgress or {}).pirate_hunter_missions_1 ~= nil)
+	local qp = okCtx and type(ctx) == "table" and (ctx.questProgress or {}) or {}
+	local active = (qp.pirate_hunter_missions_1 ~= nil) or (qp.ninja_lightning_missions_1 ~= nil)
 	if not active then
 		if next(questVisuals) ~= nil then
 			clearQuestVisuals()
@@ -1560,6 +1651,7 @@ task.spawn(function()
 			local lines = QuestLogic.worldLinesHere(targetWorld, ctx) or {}
 			local claimedMap = ctx.claimedQuestlines or {}
 			local manualNotes = {}
+			questState.suppressUlt = false
 
 			for _, line in ipairs(lines) do
 				if S.questLine ~= "All" and line.id ~= S.questLine then
@@ -1716,55 +1808,93 @@ task.spawn(function()
 							runQuestCombat(root.Position, "Officer", "Bounty Hunter: Officer Hunt")
 							return
 						elseif qid == "pirate_hunter_missions_1" then
-							local idAttr = QuestItems.ID_ATTRIBUTE or "QuestItemId"
-							local bestInst, bestId, bestPos, bestDist, bestPrompt
-							for _, inst in ipairs(CollectionService:GetTagged("QuestItem")) do
-								local itemId = inst:GetAttribute(idAttr)
-								local prompt = inst:FindFirstChildWhichIsA("ProximityPrompt", true)
-								if type(itemId) == "string" and string.find(itemId, "MapPiece", 1, true) and prompt and prompt.Enabled then
-									local pos = inst:IsA("Model") and inst:GetPivot().Position or (inst:IsA("BasePart") and inst.Position or nil)
-									if pos then
-										local d = (pos - root.Position).Magnitude
-										if not bestDist or d < bestDist then
-											bestInst, bestId, bestPos, bestDist, bestPrompt = inst, itemId, pos, d, prompt
-										end
-									end
-								end
-							end
-							if bestInst and bestId and bestPos and bestPrompt then
-								if bestDist > 6 then
-									questState.walking = true
-									Walker.step(bestPos, 4, S.questMoveType)
-									S.questStatus = string.format("Torn Map: moving to %s (%.0f studs)", bestId, bestDist)
-								else
-									if questState.walking then
-										Walker.stop()
-										questState.walking = false
-									end
-									S.questStatus = "Torn Map: collecting " .. bestId .. "..."
-									if type(fireproximityprompt) == "function" then
-										pcall(fireproximityprompt, bestPrompt)
-									else
-										pcall(function()
-											Network.FindQuestItem:InvokeServer(qid)
-										end)
-									end
-									task.wait(1.0)
-								end
-							else
-								S.questStatus = "Torn Map: all nearby pieces collected"
-							end
+							collectQuestItem(root.Position, "MapPiece", "Torn Map")
 							return
 						elseif qid == "pirate_hunter_missions_2" then
-							S.questStatus = "Launching mission: The Dig..."
+							launchQuestMission("pirate_cove", "The Dig")
+							return
+						-- World 3 (ninja)
+						elseif qid == "ninja_lightning_missions_1" then
+							collectQuestItem(root.Position, "SnakeSeal", "Lightning: Battle Plans")
+							return
+						elseif qid == "ninja_lightning_missions_2" then
+							if not ensureElementEquipped("Nature") then
+								S.questStatus = "Lightning: Need a Nature champion in inventory"
+							else
+								S.questStatus = "Lightning: Nature champion equipped"
+							end
+							return
+						elseif qid == "ninja_lightning_missions_3" then
+							ensureElementEquipped("Nature")
+							runQuestCombat(root.Position, "Lightning", "Lightning: Grounded")
+							return
+						elseif qid == "ninja_lightning_missions_4" then
+							launchQuestMission("ninja_lightning_clan", "Thunder Road")
+							return
+						elseif qid == "ninja_sand_missions_1" then
+							runQuestCombat(root.Position, "Sand", "Sand: Clear the Dunes")
+							return
+						elseif qid == "ninja_sand_missions_2" then
+							runQuestCombat(root.Position, nil, "Sand: Big Techniques (Ults)")
+							return
+						elseif qid == "ninja_sand_missions_3" then
+							if not ensureElementEquipped("Fire") then
+								S.questStatus = "Sand: Need a Fire champion in inventory"
+							else
+								S.questStatus = "Sand: Fire champion equipped"
+							end
+							return
+						elseif qid == "ninja_sand_missions_4" then
+							launchQuestMission("ninja_sand_clan", "Into the Dunes")
+							return
+						elseif qid == "ninja_water_missions_1" then
+							runQuestCombat(root.Position, "Kunoichi", "Water: Their Healers")
+							return
+						elseif qid == "ninja_water_missions_2" then
+							runQuestCombat(root.Position, "Water", "Water: Stolen Medicine")
+							return
+						elseif qid == "ninja_water_missions_3" then
+							if not ensureElementEquipped("Spark") then
+								S.questStatus = "Water: Need a Spark champion in inventory"
+							else
+								S.questStatus = "Water: Spark champion equipped"
+							end
+							return
+						elseif qid == "ninja_water_missions_4" then
+							launchQuestMission("ninja_water_clan", "The Water Hideout")
+							return
+						elseif qid == "ninja_fire_missions_1" then
+							runQuestCombat(root.Position, "Fire", "Fire: Fire Drill")
+							return
+						elseif qid == "ninja_fire_missions_2" then
+							questState.suppressUlt = true
+							runQuestCombat(root.Position, "Fire", "Fire: Back to Basics (no ult)")
+							return
+						elseif qid == "ninja_fire_missions_3" then
+							if not ensureElementEquipped("Water") then
+								S.questStatus = "Fire: Need a Water champion in inventory"
+							else
+								S.questStatus = "Fire: Water champion equipped"
+							end
+							return
+						elseif qid == "ninja_fire_missions_4" then
+							launchQuestMission("ninja_fire_clan", "Put Out the Fires")
+							return
+						elseif qid == "crazy_lady_missions_1" then
+							launchQuestMission("ninja_spire", "The Sealed Spire")
+							return
+						elseif qid == "crazy_lady_missions_2" then
+							S.questStatus = "Crazy Lady: Claiming Her Cut..."
 							pcall(function()
-								Network.Lobby_SetChosenMission:FireServer("pirate_cove")
+								Network.ClaimQuest:InvokeServer(qid)
 							end)
-							task.wait(0.6)
-							pcall(function()
-								Network.Lobby_SetReady:FireServer(true, 1)
-							end)
-							task.wait(4)
+							task.wait(1)
+							return
+						elseif qid == "pirate_hunter_digs_missions_1" then
+							runQuestCombat(root.Position, "Lightning Jonin", "Deeper Digs: Lightning Trail")
+							return
+						elseif qid == "pirate_hunter_digs_missions_2" then
+							launchQuestMission("pirate_deeper_dig", "Deeper Dig")
 							return
 						else
 							table.insert(manualNotes, qid .. " (other place / manual)")
@@ -2947,7 +3077,7 @@ end, function()
 	for _, w in ipairs(worlds) do
 		table.insert(items, {
 			text = w,
-			right = w == "alien" and "World 1" or (w == "pirate" and "World 2" or ""),
+			right = w == "alien" and "World 1" or (w == "pirate" and "World 2" or (w == "ninja" and "World 3" or (w == "city" and "World 4" or (w == "ant" and "World 5" or "")))),
 			isOn = function()
 				return S.questWorld == w
 			end,
@@ -3056,6 +3186,14 @@ local RUNS_BY_WORLD = {
 		{ id = "pirate_jailbreak", label = "Jailbreak" },
 		{ id = "pirate_cove", label = "The Dig" },
 	},
+	ninja = {
+		{ id = "ninja_lightning_clan", label = "Thunder Road (Lightning)" },
+		{ id = "ninja_sand_clan", label = "Into the Dunes (Sand)" },
+		{ id = "ninja_water_clan", label = "The Water Hideout (Water)" },
+		{ id = "ninja_fire_clan", label = "Put Out the Fires (Fire)" },
+		{ id = "ninja_spire", label = "The Sealed Spire (Tower)" },
+		{ id = "pirate_deeper_dig", label = "Deeper Dig" },
+	},
 	city = {
 		{ id = "Raids", label = "Warp to Raids (Champion City)" },
 	},
@@ -3067,6 +3205,7 @@ end, function()
 	local worlds = {
 		{ id = "alien", right = "World 1" },
 		{ id = "pirate", right = "World 2" },
+		{ id = "ninja", right = "World 3" },
 		{ id = "city", right = "Champion City / Raids" },
 	}
 	local items = {}

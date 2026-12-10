@@ -1263,6 +1263,89 @@ end)
 ---------------------------------------------------------------------------------------------------
 
 local questState = { target = nil, orderedAt = 0, walking = false, acceptBlocked = {}, clearedAt = 0, foundItems = {} }
+local questVisuals = {} -- [Instance] = { hl = Highlight, bb = BillboardGui, lbl = TextLabel }
+
+local function clearQuestVisuals()
+	for inst, v in pairs(questVisuals) do
+		pcall(function()
+			if v.hl then v.hl:Destroy() end
+			if v.bb then v.bb:Destroy() end
+		end)
+		questVisuals[inst] = nil
+	end
+end
+
+local function updateQuestItemTracker(rootPos)
+	local okCtx, ctx = pcall(Fusion.peek, QuestContext)
+	local active = okCtx and type(ctx) == "table" and ((ctx.questProgress or {}).pirate_hunter_missions_1 ~= nil)
+	if not active then
+		if next(questVisuals) ~= nil then
+			clearQuestVisuals()
+		end
+		return
+	end
+	local seen = {}
+	local idAttr = QuestItems.ID_ATTRIBUTE or "QuestItemId"
+	for _, inst in ipairs(CollectionService:GetTagged("QuestItem")) do
+		local prompt = inst:FindFirstChildWhichIsA("ProximityPrompt", true)
+		local itemId = inst:GetAttribute(idAttr) or inst.Name
+		if prompt and prompt.Enabled then
+			seen[inst] = true
+			local v = questVisuals[inst]
+			if not v then
+				local hl = Instance.new("Highlight")
+				hl.Name = "ACX_QuestGlow"
+				hl.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
+				hl.FillColor = Color3.fromRGB(255, 42, 61)
+				hl.FillTransparency = 0.25
+				hl.OutlineColor = Color3.fromRGB(255, 230, 80)
+				hl.OutlineTransparency = 0
+				hl.Adornee = inst
+				hl.Parent = inst
+
+				local adornee = inst:IsA("BasePart") and inst or (inst:IsA("Model") and (inst.PrimaryPart or inst:FindFirstChildWhichIsA("BasePart", true)))
+				local bb, lbl
+				if adornee then
+					bb = Instance.new("BillboardGui")
+					bb.Name = "ACX_QuestTracker"
+					bb.AlwaysOnTop = true
+					bb.Size = UDim2.fromOffset(170, 32)
+					bb.StudsOffset = Vector3.new(0, 3.5, 0)
+					bb.MaxDistance = 0
+					bb.Adornee = adornee
+					bb.Parent = adornee
+
+					lbl = Instance.new("TextLabel")
+					lbl.Size = UDim2.fromScale(1, 1)
+					lbl.BackgroundColor3 = Color3.fromRGB(15, 15, 18)
+					lbl.BackgroundTransparency = 0.25
+					lbl.Font = Enum.Font.GothamBold
+					lbl.TextSize = 13
+					lbl.TextColor3 = Color3.fromRGB(255, 230, 80)
+					lbl.TextStrokeTransparency = 0.2
+					lbl.Parent = bb
+					Instance.new("UICorner", lbl).CornerRadius = UDim.new(0, 6)
+				end
+				v = { hl = hl, bb = bb, lbl = lbl }
+				questVisuals[inst] = v
+			end
+			if v.lbl and rootPos then
+				local pos = inst:IsA("Model") and inst:GetPivot().Position or (inst:IsA("BasePart") and inst.Position or nil)
+				local d = pos and math.round((pos - rootPos).Magnitude) or 0
+				v.lbl.Text = string.format("★ %s [%dm]", tostring(itemId), d)
+			end
+		end
+	end
+	for inst, v in pairs(questVisuals) do
+		if not seen[inst] or not inst.Parent then
+			pcall(function()
+				if v.hl then v.hl:Destroy() end
+				if v.bb then v.bb:Destroy() end
+			end)
+			questVisuals[inst] = nil
+		end
+	end
+end
 
 local function questWorldProgressText()
 	local ok, ctx = pcall(Fusion.peek, QuestContext)
@@ -1357,6 +1440,12 @@ task.spawn(function()
 	local runHadMob = false
 	while not stopped do
 		local ok, err = pcall(function()
+			local rPos = nil
+			do
+				local r = myRoot()
+				rPos = r and r.Position or nil
+			end
+			pcall(updateQuestItemTracker, rPos)
 			if not S.autoQuest then
 				if questState.walking then
 					Walker.stop()
@@ -3185,6 +3274,7 @@ function api.Destroy()
 	S.oneShotRun = false
 	S.autoStar = false
 	pcall(Walker.stop)
+	pcall(clearQuestVisuals)
 	stopped = true
 	for _, c in ipairs(connections) do
 		pcall(function()

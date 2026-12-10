@@ -3565,8 +3565,8 @@ info(starPage, function()
 	return string.format("DISMANTLE :: %s  |  total %d", S.starDismantleStatus, S.starDismantled)
 end)
 
--- Auto Trait (below Auto Star)
-local traitPage = newPage("Auto Trait", 3)
+-- Auto Currency (below Auto Star)
+local traitPage = newPage("Auto Currency", 3)
 section(traitPage, "Auto Trait")
 toggle(traitPage, "Auto Trait", function()
 	return S.autoTrait

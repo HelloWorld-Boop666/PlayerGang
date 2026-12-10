@@ -1680,30 +1680,7 @@ task.spawn(function()
 							end
 							return
 						elseif qid == "bounty_hunter_quests_3" then
-							if questState.walking then
-								Walker.stop()
-								questState.walking = false
-							end
-							S.questStatus = "Raid: Launching Marine Base..."
-							if not Fusion.peek(HubWarpService.Busy) then
-								pcall(HubWarpService.Warp, "Raids")
-								local wEnd = os.clock() + 8
-								while not stopped and S.autoQuest and Fusion.peek(HubWarpService.Busy) and os.clock() < wEnd do
-									task.wait(0.25)
-								end
-							end
-							if S.autoQuest and not stopped then
-								local introId = (RaidMode and RaidMode.INTRO) or "intro"
-								pcall(function()
-									Network.Lobby_SetChosenChallenge:FireServer(introId, 1)
-								end)
-								task.wait(0.6)
-								pcall(function()
-									Network.Lobby_SetReady:FireServer(true, 1)
-								end)
-								task.wait(4)
-							end
-							return
+							table.insert(manualNotes, "Bounty Hunter: Marine Base Raid (manual)")
 						elseif qid == "alien_researcher_quests_3" then
 							-- Evolution skipped by user preference
 						-- World 2 (pirate)

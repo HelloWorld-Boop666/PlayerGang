@@ -121,6 +121,7 @@ local S = {
 	oneShotRun = false,
 	runWorld = "pirate",
 	selectedRun = "pirate_lieutenant",
+	runMoveType = "Walk", -- Walk | Tween Teleport
 	runStatus = "Off",
 
 	autoStar = false,
@@ -2113,7 +2114,7 @@ task.spawn(function()
 							if isFighting(runState.target) then
 								if dist > CLOSE_RANGE then
 									runState.walking = true
-									Walker.step(centroid, CLOSE_RANGE, S.questMoveType)
+									Walker.step(centroid, CLOSE_RANGE, S.runMoveType)
 								elseif runState.walking then
 									Walker.stop()
 									runState.walking = false
@@ -2131,7 +2132,7 @@ task.spawn(function()
 							end
 							if dist > CLOSE_RANGE then
 								runState.walking = true
-								Walker.step(centroid, CLOSE_RANGE, S.questMoveType)
+								Walker.step(centroid, CLOSE_RANGE, S.runMoveType)
 								S.runStatus = string.format("%s: moving (%.0f studs)", label, dist)
 							elseif runState.walking then
 								Walker.stop()
@@ -2151,7 +2152,7 @@ task.spawn(function()
 					if chest and chestId and chestPos then
 						if chestDist > 12 then
 							runState.walking = true
-							Walker.step(chestPos, 10, S.questMoveType)
+							Walker.step(chestPos, 10, S.runMoveType)
 							S.runStatus = string.format("%s: moving to chest (%.0f studs)", label, chestDist)
 							return
 						end
@@ -2244,7 +2245,7 @@ local T = {
 
 local HttpService = game:GetService("HttpService")
 local CONFIG_FILE = "ACX_hub_config.json"
-local Settings = { hideKey = "RightShift", autoQuest = false, questWorld = "pirate", questLine = "All", questMoveType = "Walk", bossFarm = false, bossWorld = "alien", bossMoveType = "Walk", oneShotRun = false, runWorld = "pirate", selectedRun = "pirate_lieutenant" } -- LeftShift is the game's Sprint
+local Settings = { hideKey = "RightShift", autoQuest = false, questWorld = "pirate", questLine = "All", questMoveType = "Walk", bossFarm = false, bossWorld = "alien", bossMoveType = "Walk", oneShotRun = false, runWorld = "pirate", selectedRun = "pirate_lieutenant", runMoveType = "Walk" } -- LeftShift is the game's Sprint
 
 pcall(function()
 	if isfile and isfile(CONFIG_FILE) then
@@ -2279,6 +2280,9 @@ if type(Settings.runWorld) == "string" and Settings.runWorld ~= "" then
 end
 if type(Settings.selectedRun) == "string" and Settings.selectedRun ~= "" then
 	S.selectedRun = Settings.selectedRun
+end
+if Settings.runMoveType == "Walk" or Settings.runMoveType == "Tween Teleport" then
+	S.runMoveType = Settings.runMoveType
 end
 if type(Settings.bossWorld) == "string" and Settings.bossWorld ~= "" then
 	S.bossWorld = Settings.bossWorld
@@ -3388,6 +3392,26 @@ end, function()
 end, function()
 	return tostring(S.runWorld)
 end, true)
+dropList(farmPage, function()
+	return 'Run Move Type: <font color="#FF2A3D">' .. S.runMoveType .. "</font>"
+end, function()
+	local items = {}
+	for _, t in ipairs({ "Walk", "Tween Teleport" }) do
+		table.insert(items, {
+			text = t,
+			right = t == "Tween Teleport" and "~72 studs/s, ground" or "Path + Dash",
+			isOn = function()
+				return S.runMoveType == t
+			end,
+			onClick = function()
+				S.runMoveType = t
+				Settings.runMoveType = t
+				saveSettings()
+			end,
+		})
+	end
+	return items
+end, nil, true)
 info(farmPage, function()
 	return string.format("RUN :: %s", S.runStatus)
 end)

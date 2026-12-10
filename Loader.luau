@@ -26,7 +26,6 @@ local GAMES = {
 	[10778033190] = {
 		name = "Anime Champions X",
 		file = "AnimeChampionsXHub.luau",
-		places = { [78266264678775] = true }, -- overworld; mission place not supported yet
 	},
 }
 

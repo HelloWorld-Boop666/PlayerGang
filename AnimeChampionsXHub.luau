@@ -131,7 +131,8 @@ end
 task.spawn(function()
 	while not stopped do
 		-- during Auto Farm, Farm Radius, or Auto Quest the ults are always on while a fight is running
-		local farmFight = (S.autoFarm or S.farmRadius or S.autoQuest) and LocalPlayer:GetAttribute("OverworldCombatState") == "in"
+		local inRun = ReplicatedStorage:FindFirstChild("GamemodeState") ~= nil
+		local farmFight = (S.autoFarm or S.farmRadius or S.autoQuest) and (inRun or LocalPlayer:GetAttribute("OverworldCombatState") == "in")
 		if S.autoUlt or farmFight then
 			local roster = equippedUids()
 			local readyCount = 0
@@ -1045,6 +1046,7 @@ local function runQuestCombat(rootPos, filterName, statusPrefix)
 end
 
 task.spawn(function()
+	local runHadMob = false
 	while not stopped do
 		local ok, err = pcall(function()
 			if not S.autoQuest then
@@ -1053,20 +1055,49 @@ task.spawn(function()
 					questState.walking = false
 				end
 				questState.target = nil
+				runHadMob = false
 				S.questStatus = "Off"
 				return
 			end
+			local root, hum = myRoot()
+			if not root or not hum or hum.Health <= 0 then
+				S.questStatus = "Waiting for the character"
+				return
+			end
+
+			-- Inside a Run / Boss place (e.g. PlaceId 79755351995296): fight all packs, then vote lobby
+			local gs = ReplicatedStorage:FindFirstChild("GamemodeState")
+			if gs and not currentWorld() then
+				local label = tostring(gs:GetAttribute("StageLabel") or gs:GetAttribute("ActivityId") or "Run")
+				local packs = worldPacks()
+				if #packs > 0 then
+					runHadMob = true
+					runQuestCombat(root.Position, nil, label)
+					return
+				end
+				if questState.walking then
+					Walker.stop()
+					questState.walking = false
+				end
+				local rem = gs:GetAttribute("EnemiesRemaining")
+				if runHadMob or rem == 0 then
+					S.questStatus = label .. " cleared! Voting to return to overworld..."
+					pcall(function()
+						Network.MatchResults_SetVote:FireServer("lobby", 1)
+					end)
+					task.wait(2)
+				else
+					S.questStatus = label .. ": waiting for enemies..."
+				end
+				return
+			end
+
 			if currentWorld() ~= "alien" then
 				if questState.walking then
 					Walker.stop()
 					questState.walking = false
 				end
 				S.questStatus = "Go to World 1 (alien) for World 1 Auto Quest"
-				return
-			end
-			local root, hum = myRoot()
-			if not root or not hum or hum.Health <= 0 then
-				S.questStatus = "Waiting for the character"
 				return
 			end
 			if LocalPlayer:GetAttribute("OverworldCombatState") == "down" then
@@ -1233,7 +1264,7 @@ local T = {
 
 local HttpService = game:GetService("HttpService")
 local CONFIG_FILE = "ACX_hub_config.json"
-local Settings = { hideKey = "RightShift" } -- LeftShift is the game's Sprint
+local Settings = { hideKey = "RightShift", autoQuest = false, questMoveType = "Walk" } -- LeftShift is the game's Sprint
 
 pcall(function()
 	if isfile and isfile(CONFIG_FILE) then
@@ -1252,6 +1283,33 @@ end
 local function saveSettings()
 	pcall(function()
 		writefile(CONFIG_FILE, HttpService:JSONEncode(Settings))
+	end)
+end
+
+-- Restore Auto Quest across place teleports (e.g. Overworld <-> Boss/Run server)
+if Settings.autoQuest then
+	S.autoQuest = true
+end
+if Settings.questMoveType == "Walk" or Settings.questMoveType == "Tween Teleport" then
+	S.questMoveType = Settings.questMoveType
+end
+
+local qot = queue_on_teleport or (syn and syn.queue_on_teleport)
+if qot and not genv.ACX_Hub_TeleportHooked then
+	genv.ACX_Hub_TeleportHooked = true
+	pcall(function()
+		LocalPlayer.OnTeleport:Connect(function(state)
+			if state == Enum.TeleportState.Started then
+				pcall(qot, [[
+					task.wait(1.5)
+					if isfile and isfile("AnimeChampionsXHub.luau") then
+						loadstring(readfile("AnimeChampionsXHub.luau"))()
+					else
+						loadstring(game:HttpGet("https://raw.githubusercontent.com/HelloWorld-Boop666/PlayerGang/main/Loader.luau"))()
+					end
+				]])
+			end
+		end)
 	end)
 end
 
@@ -2065,6 +2123,8 @@ toggle(farmPage, "Auto Quest (World 1 — in order)", function()
 	return S.autoQuest
 end, function(v)
 	S.autoQuest = v
+	Settings.autoQuest = v
+	saveSettings()
 	if v then
 		S.autoFarm = false
 		S.farmRadius = false
@@ -2084,6 +2144,8 @@ end, function()
 			end,
 			onClick = function()
 				S.questMoveType = t
+				Settings.questMoveType = t
+				saveSettings()
 			end,
 		})
 	end

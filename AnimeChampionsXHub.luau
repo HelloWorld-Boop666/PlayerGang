@@ -76,6 +76,10 @@ local CharacterDefs = require(ReplicatedStorage.Shared:WaitForChild("CharacterDe
 local QuestItems = require(ReplicatedStorage.Shared:WaitForChild("QuestItems"))
 local TraitDefs = require(ReplicatedStorage.Shared:WaitForChild("TraitDefs"))
 local RarityConfig = require(ReplicatedStorage.Config:WaitForChild("RarityConfig"))
+local DropVisuals
+pcall(function()
+	DropVisuals = require(ReplicatedStorage.Client:WaitForChild("drops"):WaitForChild("DropVisuals"))
+end)
 local RaidMode
 pcall(function()
 	RaidMode = require(ReplicatedStorage.Config:WaitForChild("RaidMode"))
@@ -145,14 +149,24 @@ local S = {
 	traitRolls = 0,
 	traitStatus = "Off",
 	lastRolledTrait = "-",
+
+	magnetDrops = false,
+	magnetRadius = 120,
 }
 
 -- the game's own order range (CombatConfig.ATTACK_ORDER.MAX_DISTANCE = 120, flat XZ distance
 -- from the character to the pack centroid). The hub orders at 110 and keeps walking up to 25 studs
 -- so the champions stay close and start hitting faster.
 local ORDER_RANGE = 110
-local CLOSE_RANGE = 25
+local CLOSE_RANGE = 14
 local TWEEN_SPEED = 72 -- safely below MovementConfig.DASH_SPEED (90)
+local DEFAULT_MAGNET_RADIUS = (DropVisuals and DropVisuals.item and DropVisuals.item.magnetRadius) or 20
+
+local function applyMagnet()
+	if DropVisuals and DropVisuals.item then
+		DropVisuals.item.magnetRadius = S.magnetDrops and S.magnetRadius or DEFAULT_MAGNET_RADIUS
+	end
+end
 
 local function equippedUids()
 	local ok, roster = pcall(Fusion.peek, RosterService.ActiveRoster)
@@ -2245,7 +2259,7 @@ local T = {
 
 local HttpService = game:GetService("HttpService")
 local CONFIG_FILE = "ACX_hub_config.json"
-local Settings = { hideKey = "RightShift", autoQuest = false, questWorld = "pirate", questLine = "All", questMoveType = "Walk", bossFarm = false, bossWorld = "alien", bossMoveType = "Walk", oneShotRun = false, runWorld = "pirate", selectedRun = "pirate_lieutenant", runMoveType = "Walk" } -- LeftShift is the game's Sprint
+local Settings = { hideKey = "RightShift", autoQuest = false, questWorld = "pirate", questLine = "All", questMoveType = "Walk", bossFarm = false, bossWorld = "alien", bossMoveType = "Walk", oneShotRun = false, runWorld = "pirate", selectedRun = "pirate_lieutenant", runMoveType = "Walk", magnetDrops = false, magnetRadius = 120 } -- LeftShift is the game's Sprint
 
 pcall(function()
 	if isfile and isfile(CONFIG_FILE) then
@@ -2284,6 +2298,13 @@ end
 if Settings.runMoveType == "Walk" or Settings.runMoveType == "Tween Teleport" then
 	S.runMoveType = Settings.runMoveType
 end
+if type(Settings.magnetDrops) == "boolean" then
+	S.magnetDrops = Settings.magnetDrops
+end
+if type(Settings.magnetRadius) == "number" then
+	S.magnetRadius = math.clamp(math.floor(Settings.magnetRadius), 20, 150)
+end
+applyMagnet()
 if type(Settings.bossWorld) == "string" and Settings.bossWorld ~= "" then
 	S.bossWorld = Settings.bossWorld
 end
@@ -3735,6 +3756,30 @@ info(miscPage, function()
 	return string.format("ULT :: %s  |  total %d", S.ultStatus, S.ultsUsed)
 end)
 
+section(miscPage, "Magnet Drops")
+toggle(miscPage, "Magnet Drops (pull Gold & drops)", function()
+	return S.magnetDrops
+end, function(v)
+	S.magnetDrops = v
+	Settings.magnetDrops = v
+	applyMagnet()
+	saveSettings()
+end)
+slider(miscPage, function(v)
+	return 'Magnet Radius: <font color="#FF2A3D">' .. tostring(v) .. " studs</font> (default 20)"
+end, 20, 150, function()
+	return S.magnetRadius
+end, function(v)
+	S.magnetRadius = v
+	Settings.magnetRadius = v
+	applyMagnet()
+	saveSettings()
+end)
+info(miscPage, function()
+	local cur = (DropVisuals and DropVisuals.item and DropVisuals.item.magnetRadius) or DEFAULT_MAGNET_RADIUS
+	return string.format("MAGNET :: %s  |  active radius: %d studs", S.magnetDrops and "ON" or "Off", cur)
+end)
+
 -- Config
 local configPage = newPage("Config", 5)
 section(configPage, "Interface")
@@ -3799,6 +3844,8 @@ function api.Destroy()
 	S.oneShotRun = false
 	S.autoStar = false
 	S.autoTrait = false
+	S.magnetDrops = false
+	pcall(applyMagnet)
 	pcall(Walker.stop)
 	pcall(clearQuestVisuals)
 	stopped = true

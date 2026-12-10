@@ -1309,7 +1309,7 @@ local function ensureElementEquipped(elementName)
 	return true
 end
 
-local function collectQuestItem(rootPos, idSubstring, label)
+local function collectQuestItem(rootPos, idSubstring, label, qid)
 	local idAttr = QuestItems.ID_ATTRIBUTE or "QuestItemId"
 	local bestInst, bestId, bestPos, bestDist, bestPrompt
 	for _, inst in ipairs(CollectionService:GetTagged("QuestItem")) do
@@ -1336,7 +1336,15 @@ local function collectQuestItem(rootPos, idSubstring, label)
 				questState.walking = false
 			end
 			S.questStatus = label .. ": collecting " .. bestId .. "..."
-			if type(fireproximityprompt) == "function" then
+			local okF, r1, r2 = pcall(function()
+				return Network.FindQuestItem:InvokeServer(qid)
+			end)
+			if okF and r1 == false and type(r2) == "table" and tostring(r2.template or ""):find("Clear", 1, true) then
+				-- Enemies guarding the quest item must be defeated first
+				runQuestCombat(bestPos, nil, label .. " (clearing guards)")
+				return
+			end
+			if (not okF or r1 == false) and type(fireproximityprompt) == "function" then
 				pcall(fireproximityprompt, bestPrompt)
 			end
 			task.wait(1.0)
@@ -1808,14 +1816,14 @@ task.spawn(function()
 							runQuestCombat(root.Position, "Officer", "Bounty Hunter: Officer Hunt")
 							return
 						elseif qid == "pirate_hunter_missions_1" then
-							collectQuestItem(root.Position, "MapPiece", "Torn Map")
+							collectQuestItem(root.Position, "MapPiece", "Torn Map", qid)
 							return
 						elseif qid == "pirate_hunter_missions_2" then
 							launchQuestMission("pirate_cove", "The Dig")
 							return
 						-- World 3 (ninja)
 						elseif qid == "ninja_lightning_missions_1" then
-							collectQuestItem(root.Position, "SnakeSeal", "Lightning: Battle Plans")
+							collectQuestItem(root.Position, "SnakeSeal", "Lightning: Battle Plans", qid)
 							return
 						elseif qid == "ninja_lightning_missions_2" then
 							if not ensureElementEquipped("Nature") then

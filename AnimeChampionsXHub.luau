@@ -1192,11 +1192,11 @@ task.spawn(function()
 						Walker.stop()
 						bossState.walking = false
 					end
-					-- Give the chest up to 7 s to spawn after Boss death (if none opened yet) before voting Return
+					-- Give chests up to 9 s to spawn after Boss death (2 s after opening to catch multi-chests/drops)
 					local anyOpened = next(bossState.openedChests) ~= nil
-					local waitLimit = anyOpened and 1.5 or 7.0
+					local waitLimit = anyOpened and 2.0 or 9.0
 					if os.clock() - bossState.clearedAt < waitLimit then
-						S.bossStatus = label .. (anyOpened and ": finishing chest..." or ": waiting for chest...")
+						S.bossStatus = label .. (anyOpened and ": collecting chest rewards..." or ": waiting for chest...")
 						return
 					end
 					if runHadBoss then
@@ -1220,6 +1220,9 @@ task.spawn(function()
 			end
 
 			-- In the Overworld: travel to bossWorld if needed, warp to gate, and ChallengeBoss
+			if next(bossState.openedChests) ~= nil then
+				table.clear(bossState.openedChests)
+			end
 			local targetWorld = S.bossWorld or currentWorld() or "alien"
 			if currentWorld() ~= targetWorld then
 				S.bossStatus = "Traveling to " .. targetWorld .. "..."
@@ -1503,8 +1506,8 @@ task.spawn(function()
 						questState.walking = false
 					end
 					local anyOpened = next(bossState.openedChests) ~= nil
-					if os.clock() - questState.clearedAt < (anyOpened and 1.2 or 4.5) then
-						S.questStatus = label .. (anyOpened and ": finishing chest..." or ": waiting for chest...")
+					if os.clock() - questState.clearedAt < (anyOpened and 2.0 or 9.0) then
+						S.questStatus = label .. (anyOpened and ": collecting chest rewards..." or ": waiting for chest...")
 						return
 					end
 					S.questStatus = label .. " cleared! Voting Return..."
@@ -1859,8 +1862,8 @@ task.spawn(function()
 						runState.walking = false
 					end
 					local anyOpened = next(bossState.openedChests) ~= nil
-					if os.clock() - runState.clearedAt < (anyOpened and 1.5 or 5.0) then
-						S.runStatus = label .. ": waiting for chest..."
+					if os.clock() - runState.clearedAt < (anyOpened and 2.0 or 9.0) then
+						S.runStatus = label .. (anyOpened and ": collecting chest rewards..." or ": waiting for chest...")
 						return
 					end
 					-- Disable oneShotRun BEFORE returning so it stays OFF in the overworld (no loop)

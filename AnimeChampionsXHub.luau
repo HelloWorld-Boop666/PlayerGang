@@ -95,6 +95,12 @@ local S = {
 	radiusStatus = "Off",
 	radiusKills = 0,
 
+	bossFarm = false,
+	bossWorld = "alien",
+	bossMoveType = "Walk", -- Walk | Tween Teleport
+	bossStatus = "Off",
+	bossKills = 0,
+
 	autoQuest = false,
 	questMoveType = "Walk", -- Walk | Tween Teleport
 	questStatus = "Off",
@@ -130,9 +136,9 @@ end
 
 task.spawn(function()
 	while not stopped do
-		-- during Auto Farm, Farm Radius, or Auto Quest the ults are always on while a fight is running
+		-- during Auto Farm, Farm Radius, Boss Farm, or Auto Quest the ults are always on while fighting
 		local inRun = ReplicatedStorage:FindFirstChild("GamemodeState") ~= nil
-		local farmFight = (S.autoFarm or S.farmRadius or S.autoQuest) and (inRun or LocalPlayer:GetAttribute("OverworldCombatState") == "in")
+		local farmFight = (S.autoFarm or S.farmRadius or S.bossFarm or S.autoQuest) and (inRun or LocalPlayer:GetAttribute("OverworldCombatState") == "in")
 		if S.autoUlt or farmFight then
 			local roster = equippedUids()
 			local readyCount = 0
@@ -947,6 +953,148 @@ task.spawn(function()
 end)
 
 ---------------------------------------------------------------------------------------------------
+-- Boss Farm: full loop between Overworld (ChallengeBoss) and Boss/Run server (kill + vote lobby).
+-- Persists bossFarm/bossWorld/bossMoveType in ACX_hub_config.json and reloads via queue_on_teleport.
+-- Turn Boss Farm OFF while inside the Boss room to stop the loop cleanly before returning.
+---------------------------------------------------------------------------------------------------
+
+local bossState = { target = nil, orderedAt = 0, walking = false }
+
+task.spawn(function()
+	local runHadBoss = false
+	while not stopped do
+		local ok, err = pcall(function()
+			if not S.bossFarm then
+				if bossState.walking then
+					Walker.stop()
+					bossState.walking = false
+				end
+				bossState.target = nil
+				runHadBoss = false
+				S.bossStatus = "Off"
+				return
+			end
+			local root, hum = myRoot()
+			if not root or not hum or hum.Health <= 0 then
+				S.bossStatus = "Waiting for the character"
+				return
+			end
+
+			-- Inside the Boss/Run server: fight the boss, then vote lobby to loop
+			local gs = ReplicatedStorage:FindFirstChild("GamemodeState")
+			if gs and not currentWorld() then
+				local label = tostring(gs:GetAttribute("StageLabel") or gs:GetAttribute("ActivityId") or "Boss")
+				local packs = worldPacks()
+				if #packs > 0 then
+					runHadBoss = true
+					if bossState.target and not packAlive(bossState.target) then
+						bossState.target = nil
+					end
+					if not bossState.target then
+						local best, bestDist
+						for _, info in ipairs(packs) do
+							local d = flatDist(info.centroid, root.Position)
+							if not best or d < bestDist then
+								best, bestDist = info, d
+							end
+						end
+						if best then
+							bossState.target = best.pack
+							bossState.orderedAt = 0
+						end
+					end
+					if bossState.target then
+						local centroid = Packs.activeCentroid(bossState.target)
+						if centroid then
+							local dist = flatDist(centroid, root.Position)
+							if isFighting(bossState.target) then
+								if dist > CLOSE_RANGE then
+									bossState.walking = true
+									Walker.step(centroid, CLOSE_RANGE, S.bossMoveType)
+								elseif bossState.walking then
+									Walker.stop()
+									bossState.walking = false
+								end
+								S.bossStatus = string.format("%s: fighting (%.0f studs)", label, dist)
+								return
+							end
+							if dist <= ORDER_RANGE then
+								local now = os.clock()
+								if now - bossState.orderedAt >= 2.5 then
+									if engage(bossState.target) then
+										bossState.orderedAt = now
+									end
+								end
+							end
+							if dist > CLOSE_RANGE then
+								bossState.walking = true
+								Walker.step(centroid, CLOSE_RANGE, S.bossMoveType)
+								S.bossStatus = string.format("%s: moving (%.0f studs)", label, dist)
+							elseif bossState.walking then
+								Walker.stop()
+								bossState.walking = false
+							end
+						end
+					end
+					return
+				end
+
+				if bossState.walking then
+					Walker.stop()
+					bossState.walking = false
+				end
+				local rem = gs:GetAttribute("EnemiesRemaining")
+				if runHadBoss or rem == 0 then
+					if runHadBoss then
+						S.bossKills += 1
+						runHadBoss = false
+					end
+					S.bossStatus = label .. " defeated! Voting to return..."
+					pcall(function()
+						Network.MatchResults_SetVote:FireServer("lobby", 1)
+					end)
+					task.wait(2)
+				else
+					S.bossStatus = label .. ": waiting for boss..."
+				end
+				return
+			end
+
+			-- In the Overworld: travel to bossWorld if needed, warp to gate, and ChallengeBoss
+			local targetWorld = S.bossWorld or currentWorld() or "alien"
+			if currentWorld() ~= targetWorld then
+				S.bossStatus = "Traveling to " .. targetWorld .. "..."
+				pcall(function()
+					Network.Overworld_Travel:InvokeServer(targetWorld)
+				end)
+				task.wait(2.5)
+				return
+			end
+			S.bossStatus = "Warping to " .. targetWorld .. " Boss gate..."
+			if not Fusion.peek(HubWarpService.Busy) then
+				pcall(HubWarpService.Warp, "gate:" .. targetWorld)
+				local wEnd = os.clock() + 8
+				while not stopped and S.bossFarm and Fusion.peek(HubWarpService.Busy) and os.clock() < wEnd do
+					task.wait(0.25)
+				end
+			end
+			if S.bossFarm and not stopped then
+				S.bossStatus = "Challenging " .. targetWorld .. " Boss..."
+				local okB, resB = pcall(function()
+					return Network.ChallengeBoss:InvokeServer(targetWorld)
+				end)
+				S.bossStatus = okB and ("Challenge sent (" .. tostring(resB) .. ")") or ("Error: " .. tostring(resB))
+				task.wait(4)
+			end
+		end)
+		if not ok then
+			S.bossStatus = "Error: " .. tostring(err):sub(1, 80)
+		end
+		task.wait(0.25)
+	end
+end)
+
+---------------------------------------------------------------------------------------------------
 -- Auto Quest (World 1: alien) — follows QuestLogic.worldLinesHere("alien", ctx) in order:
 --   1. alien_scout_missions (2 steps)
 --   2. alien_soldier_missions (4 steps)
@@ -1264,7 +1412,7 @@ local T = {
 
 local HttpService = game:GetService("HttpService")
 local CONFIG_FILE = "ACX_hub_config.json"
-local Settings = { hideKey = "RightShift", autoQuest = false, questMoveType = "Walk" } -- LeftShift is the game's Sprint
+local Settings = { hideKey = "RightShift", autoQuest = false, questMoveType = "Walk", bossFarm = false, bossWorld = "alien", bossMoveType = "Walk" } -- LeftShift is the game's Sprint
 
 pcall(function()
 	if isfile and isfile(CONFIG_FILE) then
@@ -1286,9 +1434,17 @@ local function saveSettings()
 	end)
 end
 
--- Restore Auto Quest across place teleports (e.g. Overworld <-> Boss/Run server)
-if Settings.autoQuest then
+-- Restore Auto Quest & Boss Farm across place teleports (Overworld <-> Boss/Run server)
+if Settings.bossFarm then
+	S.bossFarm = true
+elseif Settings.autoQuest then
 	S.autoQuest = true
+end
+if type(Settings.bossWorld) == "string" and Settings.bossWorld ~= "" then
+	S.bossWorld = Settings.bossWorld
+end
+if Settings.bossMoveType == "Walk" or Settings.bossMoveType == "Tween Teleport" then
+	S.bossMoveType = Settings.bossMoveType
 end
 if Settings.questMoveType == "Walk" or Settings.questMoveType == "Tween Teleport" then
 	S.questMoveType = Settings.questMoveType
@@ -1992,7 +2148,11 @@ end, function(v)
 	S.autoFarm = v
 	if v then
 		S.farmRadius = false
+		S.bossFarm = false
 		S.autoQuest = false
+		Settings.bossFarm = false
+		Settings.autoQuest = false
+		saveSettings()
 	end
 end)
 
@@ -2086,7 +2246,11 @@ end, function(v)
 	S.farmRadius = v
 	if v then
 		S.autoFarm = false
+		S.bossFarm = false
 		S.autoQuest = false
+		Settings.bossFarm = false
+		Settings.autoQuest = false
+		saveSettings()
 		pcall(Walker.stop)
 	end
 end)
@@ -2118,18 +2282,84 @@ info(farmPage, function()
 	return string.format("RADIUS :: %s  |  kills %d", S.radiusStatus, S.radiusKills)
 end)
 
+section(farmPage, "Boss Farm")
+toggle(farmPage, "Boss Farm (auto loop)", function()
+	return S.bossFarm
+end, function(v)
+	S.bossFarm = v
+	Settings.bossFarm = v
+	if v then
+		S.autoFarm = false
+		S.farmRadius = false
+		S.autoQuest = false
+		Settings.autoQuest = false
+		pcall(Walker.stop)
+	end
+	saveSettings()
+end)
+dropList(farmPage, function()
+	return 'Boss World: <font color="#FF2A3D">' .. tostring(S.bossWorld) .. "</font>"
+end, function()
+	local items = {}
+	local worlds = (OverworldMode.getReleasedWorldIds and OverworldMode.getReleasedWorldIds()) or { "alien", "pirate", "ninja", "city", "ant" }
+	for _, w in ipairs(worlds) do
+		local name = (OverworldMode.getBossName and OverworldMode.getBossName(w)) or w
+		table.insert(items, {
+			text = w,
+			right = tostring(name),
+			isOn = function()
+				return S.bossWorld == w
+			end,
+			onClick = function()
+				S.bossWorld = w
+				Settings.bossWorld = w
+				saveSettings()
+			end,
+		})
+	end
+	return items
+end, nil, true)
+dropList(farmPage, function()
+	return 'Boss Move Type: <font color="#FF2A3D">' .. S.bossMoveType .. "</font>"
+end, function()
+	local items = {}
+	for _, t in ipairs({ "Walk", "Tween Teleport" }) do
+		table.insert(items, {
+			text = t,
+			right = t == "Tween Teleport" and "~72 studs/s, ground" or "Path + Dash",
+			isOn = function()
+				return S.bossMoveType == t
+			end,
+			onClick = function()
+				S.bossMoveType = t
+				Settings.bossMoveType = t
+				saveSettings()
+			end,
+		})
+	end
+	return items
+end, nil, true)
+info(farmPage, function()
+	return string.format("BOSS :: %s  |  kills %d", S.bossStatus, S.bossKills)
+end)
+info(farmPage, function()
+	return '<font color="#FF2A3D">Tip:</font> Turn Boss Farm OFF inside the Boss room to stop the loop.'
+end)
+
 section(farmPage, "Auto Quest")
 toggle(farmPage, "Auto Quest (World 1 — in order)", function()
 	return S.autoQuest
 end, function(v)
 	S.autoQuest = v
 	Settings.autoQuest = v
-	saveSettings()
 	if v then
 		S.autoFarm = false
 		S.farmRadius = false
+		S.bossFarm = false
+		Settings.bossFarm = false
 		pcall(Walker.stop)
 	end
+	saveSettings()
 end)
 dropList(farmPage, function()
 	return 'Quest Move Type: <font color="#FF2A3D">' .. S.questMoveType .. "</font>"
@@ -2272,7 +2502,7 @@ task.spawn(function()
 		local ls = LocalPlayer:FindFirstChild("leaderstats")
 		local gold = ls and ls:FindFirstChild("Gold")
 		local gems = ls and ls:FindFirstChild("Gems")
-		badge.Text = S.autoFarm and "● SYS: FARM" or (S.farmRadius and "● SYS: RADIUS" or (S.autoQuest and "● SYS: QUEST" or (S.autoStar and "● SYS: STAR" or (S.autoUlt and "● SYS: ULT" or "● SYS: IDLE"))))
+		badge.Text = S.autoFarm and "● SYS: FARM" or (S.farmRadius and "● SYS: RADIUS" or (S.bossFarm and "● SYS: BOSS" or (S.autoQuest and "● SYS: QUEST" or (S.autoStar and "● SYS: STAR" or (S.autoUlt and "● SYS: ULT" or "● SYS: IDLE")))))
 		statusBar.Text = string.format(
 			'<font color="#FF2A3D">▸</font> Gold %s  |  Gems %s  |  %s',
 			gold and tostring(gold.Value) or "?",
@@ -2294,6 +2524,7 @@ function api.Destroy()
 	S.autoUlt = false
 	S.autoFarm = false
 	S.farmRadius = false
+	S.bossFarm = false
 	S.autoQuest = false
 	S.autoStar = false
 	pcall(Walker.stop)

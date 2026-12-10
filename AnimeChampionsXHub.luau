@@ -1416,7 +1416,7 @@ task.spawn(function()
 					local st = QuestLogic.getQuestState(qid, ctx)
 					local isAccepted = (ctx.questProgress or {})[qid] ~= nil
 
-					if st == "ready" then
+					if st == "claimable" or st == "ready" then
 						if questState.walking then
 							Walker.stop()
 							questState.walking = false

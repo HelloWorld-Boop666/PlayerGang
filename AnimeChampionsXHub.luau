@@ -111,6 +111,10 @@ local S = {
 	questMoveType = "Walk", -- Walk | Tween Teleport
 	questStatus = "Off",
 
+	oneShotRun = false,
+	selectedRun = "pirate_lieutenant",
+	runStatus = "Off",
+
 	autoStar = false,
 	starBanner = "alien",
 	starCount = 10,
@@ -147,9 +151,9 @@ end
 
 task.spawn(function()
 	while not stopped do
-		-- during Auto Farm, Farm Radius, Boss Farm, or Auto Quest the ults are always on while fighting
+		-- during Auto Farm, Farm Radius, Boss Farm, Auto Quest, or One-Shot Run the ults are always on while fighting
 		local inRun = ReplicatedStorage:FindFirstChild("GamemodeState") ~= nil
-		local farmFight = (S.autoFarm or S.farmRadius or S.bossFarm or S.autoQuest) and (inRun or LocalPlayer:GetAttribute("OverworldCombatState") == "in")
+		local farmFight = (S.autoFarm or S.farmRadius or S.bossFarm or S.autoQuest or S.oneShotRun) and (inRun or LocalPlayer:GetAttribute("OverworldCombatState") == "in")
 		if S.autoUlt or farmFight then
 			local roster = equippedUids()
 			local readyCount = 0
@@ -1519,6 +1523,169 @@ task.spawn(function()
 end)
 
 ---------------------------------------------------------------------------------------------------
+-- One-Shot Run / Mission: enters the chosen mission/raid ONCE (no loop), fights all packs,
+-- opens any chest, disables itself in ACX_hub_config.json, and votes Return ("lobby").
+---------------------------------------------------------------------------------------------------
+
+local runState = { target = nil, orderedAt = 0, walking = false, clearedAt = 0 }
+
+task.spawn(function()
+	local runHadMob = false
+	while not stopped do
+		local ok, err = pcall(function()
+			if not S.oneShotRun then
+				if runState.walking then
+					Walker.stop()
+					runState.walking = false
+				end
+				runState.target = nil
+				runState.clearedAt = 0
+				runHadMob = false
+				S.runStatus = "Off"
+				return
+			end
+			local root, hum = myRoot()
+			if not root or not hum or hum.Health <= 0 then
+				S.runStatus = "Waiting for the character"
+				return
+			end
+
+			local gs = ReplicatedStorage:FindFirstChild("GamemodeState")
+			if gs and not currentWorld() then
+				local label = tostring(gs:GetAttribute("StageLabel") or gs:GetAttribute("ActivityId") or "Run")
+				local packs = worldPacks()
+				if #packs > 0 then
+					runHadMob = true
+					runState.clearedAt = 0
+					if runState.target and not packAlive(runState.target) then
+						runState.target = nil
+					end
+					if not runState.target then
+						local best, bestDist
+						for _, info in ipairs(packs) do
+							local d = flatDist(info.centroid, root.Position)
+							if not best or d < bestDist then
+								best, bestDist = info, d
+							end
+						end
+						if best then
+							runState.target = best.pack
+							runState.orderedAt = 0
+						end
+					end
+					if runState.target then
+						local centroid = Packs.activeCentroid(runState.target)
+						if centroid then
+							local dist = flatDist(centroid, root.Position)
+							if isFighting(runState.target) then
+								if dist > CLOSE_RANGE then
+									runState.walking = true
+									Walker.step(centroid, CLOSE_RANGE, S.questMoveType)
+								elseif runState.walking then
+									Walker.stop()
+									runState.walking = false
+								end
+								S.runStatus = string.format("%s: fighting (%.0f studs)", label, dist)
+								return
+							end
+							if dist <= ORDER_RANGE then
+								local now = os.clock()
+								if now - runState.orderedAt >= 2.5 then
+									if engage(runState.target) then
+										runState.orderedAt = now
+									end
+								end
+							end
+							if dist > CLOSE_RANGE then
+								runState.walking = true
+								Walker.step(centroid, CLOSE_RANGE, S.questMoveType)
+								S.runStatus = string.format("%s: moving (%.0f studs)", label, dist)
+							elseif runState.walking then
+								Walker.stop()
+								runState.walking = false
+							end
+						end
+					end
+					return
+				end
+
+				local rem = gs:GetAttribute("EnemiesRemaining")
+				if rem == 0 or runHadMob then
+					if runState.clearedAt == 0 then
+						runState.clearedAt = os.clock()
+					end
+					local chest, chestId, chestPos, chestDist = findOpenableChest(root.Position)
+					if chest and chestId and chestPos then
+						if chestDist > 12 then
+							runState.walking = true
+							Walker.step(chestPos, 10, S.questMoveType)
+							S.runStatus = string.format("%s: moving to chest (%.0f studs)", label, chestDist)
+							return
+						end
+						if runState.walking then
+							Walker.stop()
+							runState.walking = false
+						end
+						S.runStatus = label .. ": opening chest..."
+						bossState.openedChests[chestId] = true
+						pcall(function()
+							Network.OpenChest:FireServer(chestId)
+						end)
+						task.wait(1.0)
+						return
+					end
+					if runState.walking then
+						Walker.stop()
+						runState.walking = false
+					end
+					local anyOpened = next(bossState.openedChests) ~= nil
+					if os.clock() - runState.clearedAt < (anyOpened and 1.5 or 5.0) then
+						S.runStatus = label .. ": waiting for chest..."
+						return
+					end
+					-- Disable oneShotRun BEFORE returning so it stays OFF in the overworld (no loop)
+					Settings.oneShotRun = false
+					saveSettings()
+					S.runStatus = label .. " done! Returning (auto-off)..."
+					pcall(function()
+						Network.MatchResults_SetVote:FireServer("lobby", 1)
+					end)
+					task.wait(2)
+				else
+					S.runStatus = label .. ": waiting for enemies..."
+				end
+				return
+			end
+
+			-- In the overworld: launch the selected mission or warp to Raids
+			local runId = S.selectedRun
+			if runId == "Raids" then
+				S.runStatus = "Warping to Raids (Champion City)..."
+				Settings.oneShotRun = false
+				saveSettings()
+				pcall(HubWarpService.Warp, "Raids")
+				S.oneShotRun = false
+				task.wait(2)
+				return
+			end
+			S.runStatus = "Launching mission " .. tostring(runId) .. "..."
+			pcall(function()
+				Network.Lobby_SetChosenMission:FireServer(runId)
+			end)
+			task.wait(0.6)
+			pcall(function()
+				Network.Lobby_SetReady:FireServer(true, 1)
+			end)
+			task.wait(4)
+		end)
+		if not ok then
+			S.runStatus = "Error: " .. tostring(err):sub(1, 80)
+		end
+		task.wait(0.25)
+	end
+end)
+
+---------------------------------------------------------------------------------------------------
 -- UI kit: same REDLINE look as the Player Gang hub (Anime Combat): black/red panel, neon border,
 -- corner brackets, sidebar tabs, [NN] section pills, Gotham fonts and sizes.
 ---------------------------------------------------------------------------------------------------
@@ -1544,7 +1711,7 @@ local T = {
 
 local HttpService = game:GetService("HttpService")
 local CONFIG_FILE = "ACX_hub_config.json"
-local Settings = { hideKey = "RightShift", autoQuest = false, questWorld = "pirate", questLine = "All", questMoveType = "Walk", bossFarm = false, bossWorld = "alien", bossMoveType = "Walk" } -- LeftShift is the game's Sprint
+local Settings = { hideKey = "RightShift", autoQuest = false, questWorld = "pirate", questLine = "All", questMoveType = "Walk", bossFarm = false, bossWorld = "alien", bossMoveType = "Walk", oneShotRun = false, selectedRun = "pirate_lieutenant" } -- LeftShift is the game's Sprint
 
 pcall(function()
 	if isfile and isfile(CONFIG_FILE) then
@@ -1566,11 +1733,16 @@ local function saveSettings()
 	end)
 end
 
--- Restore Auto Quest & Boss Farm across place teleports (Overworld <-> Boss/Run server)
-if Settings.bossFarm then
+-- Restore Auto Quest, Boss Farm, or One-Shot Run across place teleports
+if Settings.oneShotRun then
+	S.oneShotRun = true
+elseif Settings.bossFarm then
 	S.bossFarm = true
 elseif Settings.autoQuest then
 	S.autoQuest = true
+end
+if type(Settings.selectedRun) == "string" and Settings.selectedRun ~= "" then
+	S.selectedRun = Settings.selectedRun
 end
 if type(Settings.bossWorld) == "string" and Settings.bossWorld ~= "" then
 	S.bossWorld = Settings.bossWorld
@@ -2587,6 +2759,54 @@ info(farmPage, function()
 	return questWorldProgressText()
 end)
 
+section(farmPage, "Run / Mission (One-Shot)")
+toggle(farmPage, "Start Run (1x — auto-off on return)", function()
+	return S.oneShotRun
+end, function(v)
+	S.oneShotRun = v
+	Settings.oneShotRun = v
+	if v then
+		S.autoFarm = false
+		S.farmRadius = false
+		S.bossFarm = false
+		S.autoQuest = false
+		Settings.bossFarm = false
+		Settings.autoQuest = false
+		pcall(Walker.stop)
+	end
+	saveSettings()
+end)
+dropList(farmPage, function()
+	return 'Select Run: <font color="#FF2A3D">' .. tostring(S.selectedRun) .. "</font>"
+end, function()
+	local runs = {
+		{ id = "pirate_lieutenant", label = "The Stockade Keys (W2)" },
+		{ id = "pirate_jailbreak", label = "Jailbreak (W2)" },
+		{ id = "pirate_cove", label = "The Dig (W2)" },
+		{ id = "alien_corner", label = "Corner the General (W1)" },
+		{ id = "Raids", label = "Warp to Raids (City)" },
+	}
+	local items = {}
+	for _, r in ipairs(runs) do
+		table.insert(items, {
+			text = r.label,
+			right = r.id,
+			isOn = function()
+				return S.selectedRun == r.id
+			end,
+			onClick = function()
+				S.selectedRun = r.id
+				Settings.selectedRun = r.id
+				saveSettings()
+			end,
+		})
+	end
+	return items
+end, nil, true)
+info(farmPage, function()
+	return string.format("RUN :: %s", S.runStatus)
+end)
+
 -- Auto Star
 local starPage = newPage("Auto Star", 2)
 section(starPage, "Auto Star (Banner Summon)")
@@ -2788,6 +3008,7 @@ function api.Destroy()
 	S.farmRadius = false
 	S.bossFarm = false
 	S.autoQuest = false
+	S.oneShotRun = false
 	S.autoStar = false
 	pcall(Walker.stop)
 	stopped = true

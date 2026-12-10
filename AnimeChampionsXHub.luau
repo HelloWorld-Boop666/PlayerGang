@@ -71,7 +71,10 @@ local LiveEvents = require(ReplicatedStorage.Shared:WaitForChild("LiveEvents"))
 local MapGround = require(ReplicatedStorage.Shared:WaitForChild("utils"):WaitForChild("MapGround"))
 local QuestContext = require(Services:WaitForChild("ClientQuestContext"))
 local QuestLogic = require(ReplicatedStorage.Shared:WaitForChild("QuestLogic"))
+local ChestClaimants = require(ReplicatedStorage.Shared:WaitForChild("ChestClaimants"))
 restoreIdentity()
+
+local CollectionService = game:GetService("CollectionService")
 
 local Players = game:GetService("Players")
 local PathfindingService = game:GetService("PathfindingService")
@@ -958,7 +961,44 @@ end)
 -- Turn Boss Farm OFF while inside the Boss room to stop the loop cleanly before returning.
 ---------------------------------------------------------------------------------------------------
 
-local bossState = { target = nil, orderedAt = 0, walking = false }
+local bossState = { target = nil, orderedAt = 0, walking = false, openedChests = {}, clearedAt = 0 }
+
+local function findOpenableChest(rootPos)
+	local best, bestDist, bestId, bestPos
+	local items = Fusion.peek(DataService.Fusion.Items) or {}
+	for _, inst in ipairs(CollectionService:GetTagged("Chest")) do
+		local cid = inst:GetAttribute("ChestId")
+		if cid and not bossState.openedChests[cid] then
+			local may = true
+			pcall(function()
+				may = ChestClaimants.mayClaim(inst:GetAttribute(ChestClaimants.ATTRIBUTE), LocalPlayer.UserId)
+			end)
+			if may then
+				local keyId = inst:GetAttribute(ChestClaimants.KEY_ATTRIBUTE)
+				local canOpen = true
+				if type(keyId) == "string" and keyId ~= "" then
+					pcall(function()
+						canOpen = ChestClaimants.opensFor(
+							inst:GetAttribute(ChestClaimants.FREE_ATTRIBUTE),
+							LocalPlayer.UserId,
+							items[keyId] or 0
+						)
+					end)
+				end
+				if canOpen then
+					local pos = inst:IsA("Model") and inst:GetPivot().Position or (inst:IsA("BasePart") and inst.Position or nil)
+					if pos then
+						local d = flatDist(pos, rootPos)
+						if not best or d < bestDist then
+							best, bestDist, bestId, bestPos = inst, d, cid, pos
+						end
+					end
+				end
+			end
+		end
+	end
+	return best, bestId, bestPos, bestDist
+end
 
 -- Auto-dismiss reward popups during Boss Farm / Auto Quest so MatchResults_SetVote("lobby", 1) fires faster
 pcall(function()
@@ -1057,22 +1097,56 @@ task.spawn(function()
 					return
 				end
 
-				if bossState.walking then
-					Walker.stop()
-					bossState.walking = false
-				end
 				local rem = gs:GetAttribute("EnemiesRemaining")
-				if runHadBoss or rem == 0 then
+				if rem == 0 or runHadBoss then
+					if bossState.clearedAt == 0 then
+						bossState.clearedAt = os.clock()
+					end
+					-- Look for Boss chest(s) and open them before voting Return
+					local chest, chestId, chestPos, chestDist = findOpenableChest(root.Position)
+					if chest and chestId and chestPos then
+						if chestDist > 12 then
+							bossState.walking = true
+							Walker.step(chestPos, 10, S.bossMoveType)
+							S.bossStatus = string.format("%s: moving to chest (%.0f studs)", label, chestDist)
+							return
+						end
+						if bossState.walking then
+							Walker.stop()
+							bossState.walking = false
+						end
+						S.bossStatus = label .. ": opening chest..."
+						bossState.openedChests[chestId] = true
+						pcall(function()
+							Network.OpenChest:FireServer(chestId)
+						end)
+						task.wait(1.0)
+						return
+					end
+					if bossState.walking then
+						Walker.stop()
+						bossState.walking = false
+					end
+					-- Give the chest up to 2.5 s to spawn after Boss death before voting Return
+					if os.clock() - bossState.clearedAt < 2.5 then
+						S.bossStatus = label .. ": waiting for chest..."
+						return
+					end
 					if runHadBoss then
 						S.bossKills += 1
 						runHadBoss = false
 					end
-					S.bossStatus = label .. " defeated! Voting to return..."
+					S.bossStatus = label .. " cleared! Voting Return..."
 					pcall(function()
 						Network.MatchResults_SetVote:FireServer("lobby", 1)
 					end)
 					task.wait(2)
 				else
+					if bossState.walking then
+						Walker.stop()
+						bossState.walking = false
+					end
+					bossState.clearedAt = 0
 					S.bossStatus = label .. ": waiting for boss..."
 				end
 				return

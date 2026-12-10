@@ -72,6 +72,7 @@ local MapGround = require(ReplicatedStorage.Shared:WaitForChild("utils"):WaitFor
 local QuestContext = require(Services:WaitForChild("ClientQuestContext"))
 local QuestLogic = require(ReplicatedStorage.Shared:WaitForChild("QuestLogic"))
 local ChestClaimants = require(ReplicatedStorage.Shared:WaitForChild("ChestClaimants"))
+local CharacterDefs = require(ReplicatedStorage.Shared:WaitForChild("CharacterDefs"))
 restoreIdentity()
 
 local CollectionService = game:GetService("CollectionService")
@@ -118,6 +119,11 @@ local S = {
 	starStatus = "Off",
 	starPulls = 0,
 	starChamps = 0,
+	starAutoDismantle = false,
+	starKeepShinies = true,
+	starDismantleRarities = { Rare = true, Epic = true },
+	starDismantled = 0,
+	starDismantleStatus = "Off",
 }
 
 -- the game's own order range (CombatConfig.ATTACK_ORDER.MAX_DISTANCE = 120, flat XZ distance
@@ -307,6 +313,40 @@ task.spawn(function()
 			S.starPulls += 1
 			S.starChamps += #res.results
 			S.starStatus = string.format("Summoned %dx (%s)", #res.results, bannerId)
+			if S.starAutoDismantle and next(S.starDismantleRarities) ~= nil then
+				local eq = {}
+				for _, u in ipairs(equippedUids()) do
+					eq[u] = true
+				end
+				local toDismantle = {}
+				for _, entry in ipairs(res.results) do
+					local cd = entry.championData or entry
+					local uid = entry.uid or (type(cd) == "table" and cd.uid)
+					local cid = type(cd) == "table" and cd.id
+					local isShiny = type(cd) == "table" and cd.shiny == true
+					if type(uid) == "string" and not eq[uid] and not entry.dismantled and cid then
+						local def = CharacterDefs.get and CharacterDefs.get(cid)
+						local rar = def and def.rarity
+						if rar and S.starDismantleRarities[rar] and (not S.starKeepShinies or not isShiny) then
+							table.insert(toDismantle, uid)
+						end
+					end
+				end
+				if #toDismantle > 0 then
+					task.wait(0.35)
+					local okD, resD = pcall(function()
+						return Network.DismantleChampions:InvokeServer(toDismantle)
+					end)
+					if okD and type(resD) == "table" and resD.success ~= false then
+						S.starDismantled += #toDismantle
+						S.starDismantleStatus = string.format("Dismantled %d", #toDismantle)
+					else
+						S.starDismantleStatus = "Dismantle failed: " .. tostring(resD)
+					end
+				else
+					S.starDismantleStatus = "Nothing to dismantle"
+				end
+			end
 			waitStarSlice(math.max(2, S.starDelay))
 		else
 			S.starStatus = "Pull failed: " .. tostring(res)
@@ -2652,6 +2692,49 @@ info(starPage, function()
 end)
 info(starPage, function()
 	return string.format("pulls %d  |  champions %d  |  banner %s", S.starPulls, S.starChamps, tostring(S.starBanner))
+end)
+
+section(starPage, "Auto Dismantle")
+toggle(starPage, "Auto Dismantle after pull", function()
+	return S.starAutoDismantle
+end, function(v)
+	S.starAutoDismantle = v
+	if not v then
+		S.starDismantleStatus = "Off"
+	end
+end)
+toggle(starPage, "Keep Shinies", function()
+	return S.starKeepShinies
+end, function(v)
+	S.starKeepShinies = v
+end)
+dropList(starPage, function()
+	local picked = {}
+	for _, r in ipairs({ "Rare", "Epic", "Legendary", "Mythic" }) do
+		if S.starDismantleRarities[r] then
+			table.insert(picked, r)
+		end
+	end
+	local txt = #picked == 0 and "None" or table.concat(picked, ", ")
+	return 'Dismantle Rarities: <font color="#FF2A3D">' .. txt .. "</font>"
+end, function()
+	local items = {}
+	for _, r in ipairs({ "Rare", "Epic", "Legendary", "Mythic" }) do
+		table.insert(items, {
+			text = r,
+			right = S.starDismantleRarities[r] and "dismantle" or "keep",
+			isOn = function()
+				return S.starDismantleRarities[r] == true
+			end,
+			onClick = function()
+				S.starDismantleRarities[r] = not S.starDismantleRarities[r] or nil
+			end,
+		})
+	end
+	return items
+end, nil, false)
+info(starPage, function()
+	return string.format("DISMANTLE :: %s  |  total %d", S.starDismantleStatus, S.starDismantled)
 end)
 
 -- Misc

@@ -1127,9 +1127,11 @@ task.spawn(function()
 						Walker.stop()
 						bossState.walking = false
 					end
-					-- Give the chest up to 2.5 s to spawn after Boss death before voting Return
-					if os.clock() - bossState.clearedAt < 2.5 then
-						S.bossStatus = label .. ": waiting for chest..."
+					-- Give the chest up to 7 s to spawn after Boss death (if none opened yet) before voting Return
+					local anyOpened = next(bossState.openedChests) ~= nil
+					local waitLimit = anyOpened and 1.5 or 7.0
+					if os.clock() - bossState.clearedAt < waitLimit then
+						S.bossStatus = label .. (anyOpened and ": finishing chest..." or ": waiting for chest...")
 						return
 					end
 					if runHadBoss then

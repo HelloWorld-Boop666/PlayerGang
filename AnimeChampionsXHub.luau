@@ -1414,6 +1414,7 @@ task.spawn(function()
 				if claimed < #line.quests then
 					local qid = line.quests[claimed + 1]
 					local st = QuestLogic.getQuestState(qid, ctx)
+					local isAccepted = (ctx.questProgress or {})[qid] ~= nil
 
 					if st == "ready" then
 						if questState.walking then
@@ -1426,23 +1427,23 @@ task.spawn(function()
 						end)
 						task.wait(0.8)
 						return
-					elseif st == "available" or (st ~= "in_progress" and not QuestLogic.lineLocked(line, ctx)) then
+					elseif not isAccepted and st ~= "in_progress" and not QuestLogic.lineLocked(line, ctx) then
 						if questState.walking then
 							Walker.stop()
 							questState.walking = false
 						end
 						S.questStatus = "Accepting " .. qid .. "..."
-						local okA, resA = pcall(function()
+						local okA, resA, errA = pcall(function()
 							return Network.AcceptNpcQuest:InvokeServer(line.defaultGiver, qid)
 						end)
-						if not okA or not resA then
+						if (not okA or not resA) and errA ~= "Already accepted" then
 							pcall(HubWarpService.Warp, "npc:" .. tostring(line.defaultGiver))
-							task.wait(1.5)
+							task.wait(2)
 						else
 							task.wait(0.8)
 						end
 						return
-					elseif st == "in_progress" then
+					elseif isAccepted or st == "in_progress" then
 						-- World 1 (alien)
 						if qid == "alien_scout_missions_2" then
 							runQuestCombat(root.Position, nil, "Scout: Defeat 5 aliens")

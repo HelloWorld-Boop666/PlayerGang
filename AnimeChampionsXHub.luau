@@ -1472,7 +1472,8 @@ local qot = queue_on_teleport or (syn and syn.queue_on_teleport)
 if qot and not genv.ACX_Hub_TeleportQueued then
 	genv.ACX_Hub_TeleportQueued = true
 	pcall(qot, [[
-		task.wait(1.5)
+		if not game:IsLoaded() then game.Loaded:Wait() end
+		task.wait(3)
 		pcall(function()
 			if isfile and isfile("AnimeChampionsXHub.luau") then
 				loadstring(readfile("AnimeChampionsXHub.luau"))()

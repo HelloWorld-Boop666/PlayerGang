@@ -1426,7 +1426,7 @@ task.spawn(function()
 						end)
 						task.wait(0.8)
 						return
-					elseif st == "available" then
+					elseif st == "available" or (st ~= "in_progress" and not QuestLogic.lineLocked(line, ctx)) then
 						if questState.walking then
 							Walker.stop()
 							questState.walking = false

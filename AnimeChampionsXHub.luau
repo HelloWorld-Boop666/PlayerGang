@@ -1,0 +1,1477 @@
+--[[
+	Anime Champions X hub — Player Gang / REDLINE HUD
+
+	Built step by step: only what was approved exists here.
+	  Step 1: empty shell, sidebar tab "Auto Farm" (empty page).
+	  Step 2: sidebar tab "Config" -> pick the hide/show key (saved in ACX_hub_config.json).
+	  Step 3: sidebar tab "Misc" (between Auto Farm and Config) -> Auto Ult toggle.
+	  Step 4: Auto Farm -> toggle, Select Type (Walk; Tween not built), Select Mob (multi), Priority.
+	          Auto Ult is forced on during a farm fight.
+
+	SAFETY RULES (project rule, every feature):
+	  * Stay inside what the server is expected to check: attack orders within
+	    CombatConfig.ATTACK_ORDER.MAX_DISTANCE (120) with margin, movement at the game's own walk /
+	    sprint speeds (12 / 32), no gamepass-gated calls without the pass.
+	  * The character only WALKS (Humanoid:MoveTo). Never writes CFrame / WalkSpeed / JumpPower.
+	  * Only fires what the game's own client fires, with the same arguments, at human rates.
+]]
+
+local Players = game:GetService("Players")
+local UserInputService = game:GetService("UserInputService")
+
+local LocalPlayer = Players.LocalPlayer
+local genv = getgenv and getgenv() or _G
+
+if genv.ACX_Hub and genv.ACX_Hub.Destroy then
+	pcall(genv.ACX_Hub.Destroy)
+end
+
+local VERSION = "v0.5"
+
+-- read before any require(): requiring game modules drops this thread's identity (gethui -> nil)
+local guiParent = (gethui and gethui()) or game:GetService("CoreGui")
+local stopped = false
+local connections = {}
+
+local function restoreIdentity()
+	local set = setthreadidentity or setidentity or (syn and syn.set_thread_identity)
+	if set then
+		pcall(set, 8)
+	end
+end
+
+---------------------------------------------------------------------------------------------------
+-- Game access (the same client modules the game uses; require returns the live instances)
+---------------------------------------------------------------------------------------------------
+
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local Services = ReplicatedStorage:WaitForChild("Client"):WaitForChild("services")
+local AbilityService = require(Services:WaitForChild("ClientChampionAbilityService"))
+local RosterService = require(Services:WaitForChild("ClientRosterService"))
+local Fusion = require(ReplicatedStorage:WaitForChild("Packages"):WaitForChild("Fusion"))
+local World = require(ReplicatedStorage:WaitForChild("Shared"):WaitForChild("ecs"):WaitForChild("world"))
+local Comp = require(ReplicatedStorage.Shared:WaitForChild("Components"))
+local Packs = require(ReplicatedStorage.Shared:WaitForChild("combat"):WaitForChild("Packs"))
+local HostileFocus = require(ReplicatedStorage.Client:WaitForChild("HostileFocus"))
+local Replicator = require(ReplicatedStorage.Client:WaitForChild("replicator"))
+local Network = require(ReplicatedStorage:WaitForChild("Network"))
+restoreIdentity()
+
+local Players = game:GetService("Players")
+local PathfindingService = game:GetService("PathfindingService")
+local LocalPlayer = Players.LocalPlayer
+
+local S = {
+	autoUlt = false,
+	ultsUsed = 0,
+	ultStatus = "Off",
+
+	autoFarm = false,
+	moveType = "Walk", -- Walk | Tween Teleport (Tween not built: walk only)
+	selectedMobs = {}, -- [DisplayName] = true; empty = every enemy of the world
+	priority = "Nearest", -- Strongest | Weakest | Nearest
+	farmStatus = "Off",
+	engages = 0,
+	kills = 0,
+}
+
+-- the game's own order range (CombatConfig.ATTACK_ORDER.MAX_DISTANCE = 120, flat XZ distance
+-- from the character to the pack centroid). The hub orders at 110 to stay under the server check.
+local ORDER_RANGE = 110
+
+local function equippedUids()
+	local ok, roster = pcall(Fusion.peek, RosterService.ActiveRoster)
+	return ok and type(roster) == "table" and roster or {}
+end
+
+---------------------------------------------------------------------------------------------------
+-- Auto Ult: presses each equipped champion's ability exactly like its HUD button / hotkey
+-- (ClientChampionAbilityService.ActivateBySlotIndex -> UseChampionAbility(uid)), only when the
+-- game itself says it is ready: off cooldown, champion active, and a valid target in reach.
+-- At most one press per champion per 0.5 s check; never faster than the game's cooldown.
+---------------------------------------------------------------------------------------------------
+
+task.spawn(function()
+	while not stopped do
+		-- during Auto Farm the ults are always on, but only while a fight is running
+		local farmFight = S.autoFarm and LocalPlayer:GetAttribute("OverworldCombatState") == "in"
+		if S.autoUlt or farmFight then
+			local roster = equippedUids()
+			local readyCount = 0
+			for slot, uid in ipairs(roster) do
+				local ok, ready = pcall(AbilityService.IsReady, uid)
+				if ok and ready then
+					readyCount += 1
+					pcall(AbilityService.ActivateBySlotIndex, slot)
+					S.ultsUsed += 1
+					task.wait(0.25)
+				end
+			end
+			S.ultStatus = #roster == 0 and "No champion equipped"
+				or (readyCount > 0 and string.format("Used %d ult(s)", readyCount) or "Waiting (cooldown / no target)")
+		else
+			S.ultStatus = S.autoFarm and "Auto (farm): waiting for a fight" or "Off"
+		end
+		task.wait(0.5)
+	end
+end)
+
+---------------------------------------------------------------------------------------------------
+-- Enemies: every world's packs live in the ECS at once; PackWorld tells which world a pack is in.
+---------------------------------------------------------------------------------------------------
+
+local function myRoot()
+	local ch = LocalPlayer.Character
+	return ch and ch:FindFirstChild("HumanoidRootPart"), ch and ch:FindFirstChildOfClass("Humanoid")
+end
+
+local function flatDist(a, b)
+	return Vector3.new(a.X - b.X, 0, a.Z - b.Z).Magnitude
+end
+
+local function currentWorld()
+	return LocalPlayer:GetAttribute("OverworldWorldId")
+end
+
+-- live hostile packs of the current world: { pack, centroid, names = {DisplayName=true}, hp, label }
+local function worldPacks()
+	local world = currentWorld()
+	local list = {}
+	for pack in World:query(Comp.Pack) do
+		local ok = pcall(function()
+			if Packs.isPlayerSide(pack) or not Packs.hasActiveMember(pack) then
+				return
+			end
+			if world and World:get(pack, Comp.PackWorld) ~= world then
+				return
+			end
+			local centroid = Packs.activeCentroid(pack)
+			if not centroid then
+				return
+			end
+			local names, hp, parts = {}, 0, {}
+			for _, m in ipairs(Packs.members(pack)) do
+				local cur = World:get(m, Comp.CurrentHealth) or 0
+				if cur > 0 then
+					local n = World:get(m, Comp.DisplayName) or "?"
+					names[n] = true
+					hp += cur
+					table.insert(parts, n)
+				end
+			end
+			if hp > 0 then
+				table.insert(list, { pack = pack, centroid = centroid, names = names, hp = hp, label = table.concat(parts, ", ") })
+			end
+		end)
+	end
+	return list
+end
+
+-- unique enemy names of the current world (for Select Mob), weakest first
+local function worldMobTypes()
+	local world = currentWorld()
+	local seen, out = {}, {}
+	for pack in World:query(Comp.Pack) do
+		pcall(function()
+			if Packs.isPlayerSide(pack) or (world and World:get(pack, Comp.PackWorld) ~= world) then
+				return
+			end
+			for _, m in ipairs(Packs.members(pack)) do
+				local n = World:get(m, Comp.DisplayName)
+				if n then
+					local maxHp = World:get(m, Comp.MaxHealth) or 0
+					local lvl = World:get(m, Comp.CharacterLevel) or 0
+					local e = seen[n]
+					if not e then
+						e = { name = n, maxHp = maxHp, minLvl = lvl, maxLvl = lvl }
+						seen[n] = e
+						table.insert(out, e)
+					else
+						e.maxHp = math.max(e.maxHp, maxHp)
+						e.minLvl = math.min(e.minLvl, lvl)
+						e.maxLvl = math.max(e.maxLvl, lvl)
+					end
+				end
+			end
+		end)
+	end
+	table.sort(out, function(a, b)
+		return a.maxHp < b.maxHp
+	end)
+	return out
+end
+
+local function packWanted(info)
+	if next(S.selectedMobs) == nil then
+		return true
+	end
+	for n in pairs(info.names) do
+		if S.selectedMobs[n] then
+			return true
+		end
+	end
+	return false
+end
+
+local function isFighting(pack)
+	local ok, focus = pcall(HostileFocus.resolve)
+	return ok and focus and focus.packSet and focus.packSet[pack] == true
+end
+
+local function packAlive(pack)
+	local ok, alive = pcall(function()
+		return Packs.isLivePack(pack) and Packs.hasActiveMember(pack)
+	end)
+	return ok and alive
+end
+
+-- the same order the game sends when you click a pack (ClientUnitOrderService.submitOrder)
+local function engage(pack)
+	local ok, serverId = pcall(Replicator.get_server_entity, Replicator, pack)
+	if not ok or not serverId then
+		return false
+	end
+	Network.EngagePack:FireServer(serverId)
+	S.engages += 1
+	return true
+end
+
+---------------------------------------------------------------------------------------------------
+-- Walker (smooth): a Heartbeat loop re-issues Humanoid:MoveTo every frame toward the current path
+-- waypoint and switches to the next one before arriving, so the character never stops between
+-- waypoints. The path is computed in the background (the character keeps walking straight while
+-- it computes). Speed is the game's own (WalkSpeed / sprint untouched, no CFrame writes).
+-- Boost: on long straight stretches it presses the game's own Jump and Dash
+-- (ClientMovementService.Dash.RequestDash = the Dash key; DoubleJump not used), like a player.
+---------------------------------------------------------------------------------------------------
+
+local RunService = game:GetService("RunService")
+local DashMod
+pcall(function()
+	DashMod = require(Services:WaitForChild("ClientMovementService"):WaitForChild("Dash"))
+end)
+restoreIdentity()
+
+S.dashBoost = true
+S.dashes = 0
+
+local Walker = {
+	active = false,
+	goal = nil,
+	pathGoal = nil,
+	waypoints = nil,
+	index = 1,
+	computing = false,
+	pathAt = 0,
+	lastPos = nil,
+	stuckSince = nil,
+	lastDash = 0,
+	noBoostWithin = 0, -- no dash when closer than this to the goal (set by the farm)
+}
+
+local function computePath(from, goal)
+	if Walker.computing then
+		return
+	end
+	Walker.computing = true
+	task.spawn(function()
+		local path = PathfindingService:CreatePath({ AgentRadius = 2.5, AgentHeight = 5, AgentCanJump = true, WaypointSpacing = 10 })
+		local ok = pcall(function()
+			path:ComputeAsync(from, goal)
+		end)
+		if Walker.active and Walker.goal then
+			if ok and path.Status == Enum.PathStatus.Success then
+				Walker.waypoints = path:GetWaypoints()
+				Walker.index = math.min(2, #Walker.waypoints)
+			else
+				Walker.waypoints = nil -- no path: straight line to the goal
+			end
+			Walker.pathGoal, Walker.pathAt = goal, os.clock()
+		end
+		Walker.computing = false
+	end)
+end
+
+-- straight distance ahead along the path from the current waypoint, until it turns > 20 degrees
+local function straightRunAhead(rootPos)
+	local wps = Walker.waypoints
+	if not wps then
+		return Walker.goal and flatDist(Walker.goal, rootPos) or 0
+	end
+	local first = wps[Walker.index]
+	if not first then
+		return 0
+	end
+	local dir = Vector3.new(first.Position.X - rootPos.X, 0, first.Position.Z - rootPos.Z)
+	if dir.Magnitude < 0.1 then
+		return 0
+	end
+	dir = dir.Unit
+	local run, prev = flatDist(first.Position, rootPos), first.Position
+	for i = Walker.index + 1, #wps do
+		local wp = wps[i]
+		if wp.Action == Enum.PathWaypointAction.Jump then
+			break
+		end
+		local seg = Vector3.new(wp.Position.X - prev.X, 0, wp.Position.Z - prev.Z)
+		if seg.Magnitude > 0.1 then
+			if seg.Unit:Dot(dir) < 0.94 or math.abs(wp.Position.Y - prev.Y) > 4 then
+				break
+			end
+			run += seg.Magnitude
+		end
+		prev = wp.Position
+	end
+	return run
+end
+
+function Walker.stop()
+	if not Walker.active then
+		return
+	end
+	Walker.active, Walker.goal, Walker.waypoints, Walker.pathGoal = false, nil, nil, nil
+	local root, hum = myRoot()
+	if root and hum then
+		hum:MoveTo(root.Position)
+	end
+end
+
+-- called by the farm every tick with the current goal; the Heartbeat loop does the walking
+function Walker.step(goal, noBoostWithin)
+	Walker.goal = goal
+	Walker.noBoostWithin = noBoostWithin or 0
+	if not Walker.active then
+		Walker.active = true
+		Walker.waypoints, Walker.pathGoal, Walker.stuckSince, Walker.lastPos = nil, nil, nil, nil
+	end
+end
+
+table.insert(connections, RunService.Heartbeat:Connect(function()
+	if not Walker.active or not Walker.goal then
+		return
+	end
+	local root, hum = myRoot()
+	if not root or not hum or hum.Health <= 0 then
+		return
+	end
+	local now = os.clock()
+	local goal = Walker.goal
+	local pos = root.Position
+
+	-- (re)path: first time, goal moved, every 4 s, or stuck
+	if not Walker.pathGoal or flatDist(Walker.pathGoal, goal) > 20 or now - Walker.pathAt > 4 then
+		computePath(pos, goal)
+	end
+
+	-- current point to walk to
+	local target = goal
+	local wps = Walker.waypoints
+	if wps then
+		local wp = wps[Walker.index]
+		-- switch waypoint before arriving (no stop), also if already passed it
+		while wp and Walker.index < #wps do
+			local d = flatDist(wp.Position, pos)
+			local nextWp = wps[Walker.index + 1]
+			local passed = nextWp and flatDist(nextWp.Position, pos) < flatDist(nextWp.Position, wp.Position)
+			if d < 6 or passed then
+				if wp.Action == Enum.PathWaypointAction.Jump then
+					hum.Jump = true
+				end
+				Walker.index += 1
+				wp = wps[Walker.index]
+			else
+				break
+			end
+		end
+		if wp then
+			target = wp.Position
+			if wp.Action == Enum.PathWaypointAction.Jump and flatDist(wp.Position, pos) < 8 then
+				hum.Jump = true
+			end
+		end
+	end
+	hum:MoveTo(target)
+
+	-- boost: jump, then the game's Dash in the air (dash + glide) on a long straight stretch
+	if S.dashBoost and DashMod and now - Walker.lastDash > 1.2 and not DashMod.IsActive() then
+		local toGoal = flatDist(goal, pos)
+		if toGoal > Walker.noBoostWithin + 60 and straightRunAhead(pos) > 55 then
+			local st = hum:GetState()
+			if st == Enum.HumanoidStateType.Running or st == Enum.HumanoidStateType.RunningNoPhysics then
+				Walker.lastDash = now
+				hum.Jump = true
+				task.delay(0.18, function()
+					if Walker.active and S.dashBoost then
+						pcall(DashMod.RequestDash)
+						S.dashes += 1
+					end
+				end)
+			end
+		end
+	end
+
+	-- stuck: under 1 stud in 1.5 s -> jump once and re-path
+	if Walker.lastPos and (pos - Walker.lastPos).Magnitude < 0.05 then
+		Walker.stuckSince = Walker.stuckSince or now
+		if now - Walker.stuckSince > 1.5 then
+			hum.Jump = true
+			Walker.pathGoal, Walker.stuckSince = nil, nil
+		end
+	else
+		Walker.stuckSince = nil
+	end
+	Walker.lastPos = pos
+end))
+
+---------------------------------------------------------------------------------------------------
+-- Auto Farm: pick a pack (selected enemies, by priority), walk until it is inside the order range,
+-- send the game's click order (EngagePack), stay while the champions fight. If the order was not
+-- taken (pack not in the fight after 2.5 s), click again - at most once every 2.5 s.
+-- Drops are claimed by the game itself (ClaimDrop, magnet 15 / autoCollect).
+---------------------------------------------------------------------------------------------------
+
+local farm = { target = nil, label = "", orderedAt = 0, pickedAt = 0, skip = {}, walking = false }
+
+local function scorePack(info, rootPos)
+	if S.priority == "Strongest" then
+		return -info.hp
+	elseif S.priority == "Weakest" then
+		return info.hp
+	end
+	return flatDist(info.centroid, rootPos)
+end
+
+local function pickTarget(rootPos)
+	local best, bestScore
+	local now = os.clock()
+	for _, info in ipairs(worldPacks()) do
+		if packWanted(info) and not (farm.skip[info.pack] and farm.skip[info.pack] > now) then
+			local sc = scorePack(info, rootPos)
+			-- equal priority: nearer first
+			if not best or sc < bestScore or (sc == bestScore and flatDist(info.centroid, rootPos) < flatDist(best.centroid, rootPos)) then
+				best, bestScore = info, sc
+			end
+		end
+	end
+	return best
+end
+
+task.spawn(function()
+	while not stopped do
+		local ok, err = pcall(function()
+			if not S.autoFarm then
+				if farm.walking then
+					Walker.stop()
+					farm.walking = false
+				end
+				farm.target = nil
+				S.farmStatus = "Off"
+				return
+			end
+			if S.moveType ~= "Walk" then
+				if farm.walking then
+					Walker.stop()
+					farm.walking = false
+				end
+				S.farmStatus = "Tween Teleport is not built yet: pick Walk"
+				return
+			end
+			local root, hum = myRoot()
+			if not root or not hum or hum.Health <= 0 then
+				S.farmStatus = "Waiting for the character"
+				return
+			end
+			local combat = LocalPlayer:GetAttribute("OverworldCombatState")
+			if combat == "down" then
+				if farm.walking then
+					Walker.stop()
+					farm.walking = false
+				end
+				farm.target = nil
+				S.farmStatus = "Team down: waiting for the revive"
+				return
+			end
+
+			-- target finished?
+			if farm.target and not packAlive(farm.target) then
+				S.kills += 1
+				farm.target = nil
+			end
+			-- a fight we did not pick (an enemy pulled us): finish it first
+			if not farm.target then
+				local okF, focus = pcall(HostileFocus.resolve)
+				if okF and focus and focus.packSet then
+					for p in pairs(focus.packSet) do
+						if packAlive(p) then
+							farm.target, farm.label, farm.pickedAt, farm.orderedAt = p, "enemy that engaged you", os.clock(), os.clock()
+							break
+						end
+					end
+				end
+			end
+			if not farm.target then
+				local info = pickTarget(root.Position)
+				if not info then
+					if farm.walking then
+						Walker.stop()
+						farm.walking = false
+					end
+					S.farmStatus = next(S.selectedMobs) and "No selected enemy alive in this world" or "No enemy in this world"
+					return
+				end
+				farm.target, farm.label, farm.pickedAt, farm.orderedAt = info.pack, info.label, os.clock(), 0
+			end
+
+			local now = os.clock()
+			-- give up on a pack that takes too long (blocked path, stuck fight) for 30 s
+			if now - farm.pickedAt > 90 then
+				farm.skip[farm.target] = now + 30
+				farm.target = nil
+				S.farmStatus = "Target timed out: picking another"
+				return
+			end
+
+			local centroid = Packs.activeCentroid(farm.target)
+			if not centroid then
+				farm.target = nil
+				return
+			end
+			local dist = flatDist(centroid, root.Position)
+			local fighting = isFighting(farm.target)
+
+			if fighting then
+				if farm.walking then
+					Walker.stop()
+					farm.walking = false
+				end
+				S.farmStatus = string.format("Fighting %s (%.0f studs)", farm.label, dist)
+				return
+			end
+
+			if dist <= ORDER_RANGE then
+				if now - farm.orderedAt >= 2.5 then
+					if engage(farm.target) then
+						farm.orderedAt = now
+					end
+				end
+				if farm.walking and dist <= ORDER_RANGE - 15 then
+					Walker.stop()
+					farm.walking = false
+				end
+				S.farmStatus = string.format("Attacking %s (%.0f studs)", farm.label, dist)
+			end
+			if dist > ORDER_RANGE - 15 then
+				farm.walking = true
+				Walker.step(Vector3.new(centroid.X, root.Position.Y, centroid.Z), ORDER_RANGE)
+				if dist > ORDER_RANGE then
+					S.farmStatus = string.format("Walking to %s (%.0f studs)", farm.label, dist)
+				end
+			end
+		end)
+		if not ok then
+			S.farmStatus = "Error: " .. tostring(err):sub(1, 80)
+		end
+		task.wait(0.2)
+	end
+end)
+
+---------------------------------------------------------------------------------------------------
+-- UI kit: same REDLINE look as the Player Gang hub (Anime Combat): black/red panel, neon border,
+-- corner brackets, sidebar tabs, [NN] section pills, Gotham fonts and sizes.
+---------------------------------------------------------------------------------------------------
+
+local T = {
+	Bg = Color3.fromRGB(10, 10, 11),
+	Sidebar = Color3.fromRGB(13, 13, 14),
+	Field = Color3.fromRGB(15, 15, 16),
+	Tint = Color3.fromRGB(22, 20, 21),
+	Stroke = Color3.fromRGB(86, 22, 30),
+	Text = Color3.fromRGB(238, 236, 238),
+	Dim = Color3.fromRGB(154, 138, 142),
+	Accent = Color3.fromRGB(255, 42, 61),
+	AccentDim = Color3.fromRGB(150, 24, 36),
+	Off = Color3.fromRGB(34, 34, 36),
+	KnobOn = Color3.fromRGB(255, 225, 228),
+	KnobOff = Color3.fromRGB(120, 116, 120),
+}
+
+---------------------------------------------------------------------------------------------------
+-- Saved settings (executor workspace: ACX_hub_config.json)
+---------------------------------------------------------------------------------------------------
+
+local HttpService = game:GetService("HttpService")
+local CONFIG_FILE = "ACX_hub_config.json"
+local Settings = { hideKey = "RightShift" } -- LeftShift is the game's Sprint
+
+pcall(function()
+	if isfile and isfile(CONFIG_FILE) then
+		local saved = HttpService:JSONDecode(readfile(CONFIG_FILE))
+		for k, v in pairs(saved) do
+			Settings[k] = v
+		end
+	end
+end)
+if not pcall(function()
+	return Enum.KeyCode[Settings.hideKey]
+end) then
+	Settings.hideKey = "RightShift"
+end
+
+local function saveSettings()
+	pcall(function()
+		writefile(CONFIG_FILE, HttpService:JSONEncode(Settings))
+	end)
+end
+
+local bindingKey = false -- true while the Config page waits for a key press
+local gui = Instance.new("ScreenGui")
+gui.Name = "ACX_Hub"
+gui.ResetOnSpawn = false
+gui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+gui.IgnoreGuiInset = true
+
+local function make(class, props, children)
+	local inst = Instance.new(class)
+	for k, v in pairs(props or {}) do
+		inst[k] = v
+	end
+	for _, c in ipairs(children or {}) do
+		c.Parent = inst
+	end
+	return inst
+end
+
+local function corner(r)
+	return make("UICorner", { CornerRadius = UDim.new(0, r or 4) })
+end
+
+local function stroke(color, thickness, transparency)
+	return make("UIStroke", {
+		Color = color or T.Stroke,
+		Thickness = thickness or 1,
+		Transparency = transparency or 0,
+		ApplyStrokeMode = Enum.ApplyStrokeMode.Border,
+	})
+end
+
+local WIDTH, HEIGHT, SIDEBAR = 640, 430, 160
+
+local holder = make("Frame", {
+	Name = "Main",
+	Size = UDim2.fromOffset(WIDTH, HEIGHT),
+	Position = UDim2.new(0.5, -WIDTH / 2, 0.5, -HEIGHT / 2),
+	BackgroundTransparency = 1,
+	Parent = gui,
+})
+
+for i, t in ipairs({ 0.55, 0.72, 0.85 }) do
+	make("Frame", {
+		Size = UDim2.new(1, i * 6, 1, i * 6),
+		Position = UDim2.fromOffset(-i * 3, -i * 3),
+		BackgroundTransparency = 1,
+		ZIndex = 0,
+		Parent = holder,
+	}, { corner(10 + i * 2), stroke(T.Accent, 2, t) })
+end
+
+local panel = make("Frame", {
+	Name = "Panel",
+	Size = UDim2.fromScale(1, 1),
+	BackgroundColor3 = T.Bg,
+	BorderSizePixel = 0,
+	ZIndex = 1,
+	Parent = holder,
+}, { corner(10), stroke(T.Accent, 2, 0) })
+
+local function bracket(ax, ay)
+	local size, thick, gap = 16, 2, 14
+	local x = ax == 0 and -gap or WIDTH + gap - size
+	local y = ay == 0 and -gap or HEIGHT + gap - size
+	local f = make("Frame", { Size = UDim2.fromOffset(size, size), Position = UDim2.fromOffset(x, y), BackgroundTransparency = 1, Parent = holder })
+	make("Frame", { Size = UDim2.fromOffset(size, thick), Position = UDim2.fromOffset(0, ay == 0 and 0 or size - thick), BackgroundColor3 = T.AccentDim, BorderSizePixel = 0, Parent = f })
+	make("Frame", { Size = UDim2.fromOffset(thick, size), Position = UDim2.fromOffset(ax == 0 and 0 or size - thick, 0), BackgroundColor3 = T.AccentDim, BorderSizePixel = 0, Parent = f })
+end
+bracket(0, 0)
+bracket(1, 0)
+bracket(0, 1)
+bracket(1, 1)
+
+-- header
+local header = make("Frame", { Size = UDim2.new(1, 0, 0, 48), BackgroundTransparency = 1, ZIndex = 2, Parent = panel })
+make("Frame", { Size = UDim2.fromOffset(9, 9), Position = UDim2.new(0, 18, 0.5, -4), BackgroundColor3 = T.Accent, BorderSizePixel = 0, ZIndex = 2, Parent = header })
+local titleLabel = make("TextLabel", {
+	Size = UDim2.new(1, 0, 1, 0),
+	BackgroundTransparency = 1,
+	Font = Enum.Font.GothamBold,
+	TextSize = 17,
+	TextXAlignment = Enum.TextXAlignment.Center,
+	TextColor3 = T.Accent,
+	Text = "Player Gang  |  Anime Champions X",
+	ZIndex = 2,
+	Parent = header,
+}, { make("UIStroke", { Color = Color3.new(0, 0, 0), Thickness = 1.5, Transparency = 0.15 }) })
+local titleBars = {
+	make("Frame", { Size = UDim2.fromOffset(26, 2), AnchorPoint = Vector2.new(1, 0.5), BackgroundColor3 = T.Accent, BorderSizePixel = 0, ZIndex = 2, Parent = header }),
+	make("Frame", { Size = UDim2.fromOffset(26, 2), AnchorPoint = Vector2.new(0, 0.5), BackgroundColor3 = T.Accent, BorderSizePixel = 0, ZIndex = 2, Parent = header }),
+}
+local function placeTitleBars()
+	local half = titleLabel.TextBounds.X / 2 + 12
+	titleBars[1].Position = UDim2.new(0.5, -half, 0.5, 0)
+	titleBars[2].Position = UDim2.new(0.5, half, 0.5, 0)
+end
+placeTitleBars()
+table.insert(connections, titleLabel:GetPropertyChangedSignal("TextBounds"):Connect(placeTitleBars))
+local badge = make("TextLabel", {
+	Size = UDim2.fromOffset(104, 22),
+	Position = UDim2.new(0, 34, 0.5, -11),
+	BackgroundColor3 = T.Tint,
+	Font = Enum.Font.GothamBold,
+	TextSize = 12,
+	TextColor3 = T.Accent,
+	Text = "● SYS: IDLE",
+	ZIndex = 2,
+	Parent = header,
+}, { corner(4), stroke(T.Accent, 1, 0.2) })
+make("Frame", { Size = UDim2.new(1, 0, 0, 1), Position = UDim2.new(0, 0, 1, 0), BackgroundColor3 = T.Stroke, BorderSizePixel = 0, ZIndex = 2, Parent = header })
+make("Frame", { Size = UDim2.fromOffset(120, 3), Position = UDim2.new(1, -230, 0, -1), BackgroundColor3 = T.Accent, BorderSizePixel = 0, ZIndex = 3, Parent = panel })
+make("Frame", { Size = UDim2.fromOffset(90, 3), Position = UDim2.new(0, 190, 1, -2), BackgroundColor3 = T.AccentDim, BorderSizePixel = 0, ZIndex = 3, Parent = panel })
+
+local function headerButton(text, x)
+	return make("TextButton", {
+		Size = UDim2.fromOffset(28, 28),
+		Position = UDim2.new(1, x, 0.5, -14),
+		BackgroundTransparency = 1,
+		AutoButtonColor = false,
+		Font = Enum.Font.GothamBold,
+		TextSize = 17,
+		TextColor3 = T.Accent,
+		Text = text,
+		ZIndex = 2,
+		Parent = header,
+	})
+end
+local closeBtn = headerButton("_", -76)
+local unloadBtn = headerButton("X", -42)
+
+do
+	local dragging, dragStart, startPos
+	table.insert(connections, header.InputBegan:Connect(function(input)
+		if input.UserInputType == Enum.UserInputType.MouseButton1 then
+			dragging, dragStart, startPos = true, input.Position, holder.Position
+		end
+	end))
+	table.insert(connections, UserInputService.InputChanged:Connect(function(input)
+		if dragging and input.UserInputType == Enum.UserInputType.MouseMovement then
+			local d = input.Position - dragStart
+			holder.Position = UDim2.new(startPos.X.Scale, startPos.X.Offset + d.X, startPos.Y.Scale, startPos.Y.Offset + d.Y)
+		end
+	end))
+	table.insert(connections, UserInputService.InputEnded:Connect(function(input)
+		if input.UserInputType == Enum.UserInputType.MouseButton1 then
+			dragging = false
+		end
+	end))
+end
+
+-- sidebar
+local sidebarBg = make("Frame", {
+	Size = UDim2.new(0, SIDEBAR, 1, -50),
+	Position = UDim2.fromOffset(0, 49),
+	BackgroundColor3 = T.Sidebar,
+	BorderSizePixel = 0,
+	ZIndex = 2,
+	Parent = panel,
+}, { make("UICorner", { CornerRadius = UDim.new(0, 10) }) })
+make("Frame", { Size = UDim2.new(0, 12, 1, 0), Position = UDim2.new(1, -12, 0, 0), BackgroundColor3 = T.Sidebar, BorderSizePixel = 0, ZIndex = 2, Parent = sidebarBg })
+make("Frame", { Size = UDim2.new(1, 0, 0, 12), BackgroundColor3 = T.Sidebar, BorderSizePixel = 0, ZIndex = 2, Parent = sidebarBg })
+make("Frame", { Size = UDim2.new(0, 1, 1, 0), Position = UDim2.new(1, 0, 0, 0), BackgroundColor3 = T.Stroke, BorderSizePixel = 0, ZIndex = 3, Parent = sidebarBg })
+
+local sidebar = make("ScrollingFrame", {
+	Size = UDim2.new(1, 0, 1, -50),
+	BackgroundTransparency = 1,
+	BorderSizePixel = 0,
+	ScrollBarThickness = 2,
+	ScrollBarImageColor3 = T.Accent,
+	ScrollingDirection = Enum.ScrollingDirection.Y,
+	VerticalScrollBarInset = Enum.ScrollBarInset.ScrollBar,
+	CanvasSize = UDim2.new(),
+	AutomaticCanvasSize = Enum.AutomaticSize.Y,
+	ZIndex = 3,
+	Parent = sidebarBg,
+}, {
+	make("UIListLayout", { Padding = UDim.new(0, 6), SortOrder = Enum.SortOrder.LayoutOrder }),
+	make("UIPadding", { PaddingTop = UDim.new(0, 16), PaddingBottom = UDim.new(0, 8) }),
+})
+make("Frame", { Size = UDim2.new(1, -30, 0, 1), Position = UDim2.new(0, 15, 1, -42), BackgroundColor3 = T.Stroke, BorderSizePixel = 0, ZIndex = 3, Parent = sidebarBg })
+make("TextLabel", {
+	Size = UDim2.new(1, 0, 0, 36),
+	Position = UDim2.new(0, 0, 1, -38),
+	BackgroundTransparency = 1,
+	Font = Enum.Font.GothamMedium,
+	TextSize = 12,
+	TextColor3 = T.Dim,
+	Text = string.format("v%d // REDLINE", game.PlaceVersion),
+	ZIndex = 3,
+	Parent = sidebarBg,
+})
+
+local pagesHolder = make("Frame", {
+	Size = UDim2.new(1, -SIDEBAR - 24, 1, -50 - 32),
+	Position = UDim2.fromOffset(SIDEBAR + 16, 50),
+	BackgroundTransparency = 1,
+	ClipsDescendants = true,
+	ZIndex = 2,
+	Parent = panel,
+})
+
+local statusBar = make("TextLabel", {
+	Size = UDim2.new(1, -SIDEBAR - 32, 0, 26),
+	Position = UDim2.new(0, SIDEBAR + 16, 1, -30),
+	BackgroundTransparency = 1,
+	Font = Enum.Font.Code,
+	TextSize = 12,
+	TextXAlignment = Enum.TextXAlignment.Left,
+	TextColor3 = T.Dim,
+	TextTruncate = Enum.TextTruncate.AtEnd,
+	RichText = true,
+	Text = "",
+	ZIndex = 2,
+	Parent = panel,
+})
+make("Frame", { Size = UDim2.new(1, -SIDEBAR - 32, 0, 1), Position = UDim2.new(0, SIDEBAR + 16, 1, -32), BackgroundColor3 = T.Stroke, BorderSizePixel = 0, ZIndex = 2, Parent = panel })
+
+local pages, tabButtons = {}, {}
+local function selectPage(name)
+	for n, p in pairs(pages) do
+		p.Visible = n == name
+	end
+	for n, b in pairs(tabButtons) do
+		local active = n == name
+		b.BackgroundTransparency = active and 0 or 1
+		b.Label.TextColor3 = active and T.Text or T.Dim
+		b.Bar.Visible = active
+		b.Arrow.Visible = active
+	end
+end
+
+local sectionCounters = {}
+
+local function newPage(name, order)
+	local page = make("ScrollingFrame", {
+		Name = name,
+		Size = UDim2.fromScale(1, 1),
+		BackgroundTransparency = 1,
+		BorderSizePixel = 0,
+		ScrollBarThickness = 2,
+		ScrollBarImageColor3 = T.Accent,
+		CanvasSize = UDim2.new(),
+		AutomaticCanvasSize = Enum.AutomaticSize.Y,
+		Visible = false,
+		ZIndex = 2,
+		Parent = pagesHolder,
+	}, {
+		make("UIListLayout", { Padding = UDim.new(0, 6), SortOrder = Enum.SortOrder.LayoutOrder }),
+		make("UIPadding", { PaddingTop = UDim.new(0, 14), PaddingLeft = UDim.new(0, 3), PaddingRight = UDim.new(0, 10), PaddingBottom = UDim.new(0, 10) }),
+	})
+	pages[name] = page
+	sectionCounters[page] = 0
+	local btn = make("TextButton", {
+		Size = UDim2.new(1, 0, 0, 38),
+		BackgroundColor3 = T.Tint,
+		BackgroundTransparency = 1,
+		AutoButtonColor = false,
+		Text = "",
+		LayoutOrder = order,
+		ZIndex = 3,
+		Parent = sidebar,
+	})
+	make("TextLabel", {
+		Name = "Label",
+		Size = UDim2.new(1, -28, 1, 0),
+		Position = UDim2.fromOffset(22, 0),
+		BackgroundTransparency = 1,
+		Font = Enum.Font.GothamMedium,
+		TextSize = 14,
+		TextXAlignment = Enum.TextXAlignment.Left,
+		TextColor3 = T.Dim,
+		Text = string.upper(name),
+		ZIndex = 4,
+		Parent = btn,
+	})
+	make("Frame", { Name = "Bar", Size = UDim2.new(0, 3, 1, 0), BackgroundColor3 = T.Accent, BorderSizePixel = 0, Visible = false, ZIndex = 4, Parent = btn })
+	make("TextLabel", {
+		Name = "Arrow",
+		Size = UDim2.fromOffset(12, 38),
+		Position = UDim2.new(1, -8, 0, 0),
+		BackgroundTransparency = 1,
+		Font = Enum.Font.GothamBold,
+		TextSize = 15,
+		TextColor3 = T.Accent,
+		Text = "◀",
+		Visible = false,
+		ZIndex = 4,
+		Parent = btn,
+	})
+	tabButtons[name] = btn
+	table.insert(connections, btn.MouseButton1Click:Connect(function()
+		selectPage(name)
+	end))
+	return page
+end
+
+local orderCounter = 0
+local function nextOrder()
+	orderCounter += 1
+	return orderCounter
+end
+
+-- [NN] NAME pill, left aligned, accent line to the right, 18 px gap above (none on the first)
+local function section(page, text)
+	sectionCounters[page] = (sectionCounters[page] or 0) + 1
+	local first = sectionCounters[page] == 1
+	local GAP = first and 0 or 18
+	local r = make("Frame", {
+		Size = UDim2.new(1, 0, 0, 38 + GAP),
+		BackgroundTransparency = 1,
+		LayoutOrder = nextOrder(),
+		ZIndex = 2,
+		Parent = page,
+	}, { make("UIPadding", { Name = "Gap", PaddingTop = UDim.new(0, GAP) }) })
+	local tag = make("TextLabel", {
+		Size = UDim2.fromOffset(0, 32),
+		Position = UDim2.fromOffset(0, 3),
+		AutomaticSize = Enum.AutomaticSize.X,
+		BackgroundColor3 = T.Tint,
+		Font = Enum.Font.GothamBold,
+		TextSize = 18,
+		TextColor3 = T.Text,
+		RichText = true,
+		Text = string.format('<font color="#FF2A3D">[%02d]</font> %s', sectionCounters[page], string.upper(text)),
+		ZIndex = 3,
+		Parent = r,
+	}, {
+		corner(4),
+		make("UIStroke", { Color = T.Accent, Thickness = 1, Transparency = 0.35, ApplyStrokeMode = Enum.ApplyStrokeMode.Border }),
+		make("UIPadding", { PaddingLeft = UDim.new(0, 14), PaddingRight = UDim.new(0, 14) }),
+	})
+	local line = make("Frame", { Size = UDim2.new(0, 0, 0, 1), Position = UDim2.new(0, 0, 0, 19), BackgroundColor3 = T.Accent, BackgroundTransparency = 0.5, BorderSizePixel = 0, ZIndex = 2, Parent = r })
+	local function place()
+		local w = tag.AbsoluteSize.X + 12
+		line.Position = UDim2.new(0, w, 0, 19)
+		line.Size = UDim2.new(1, -w, 0, 1)
+	end
+	table.insert(connections, tag:GetPropertyChangedSignal("AbsoluteSize"):Connect(place))
+	task.defer(place)
+	return tag
+end
+
+local function row(page, height)
+	return make("Frame", {
+		Size = UDim2.new(1, 0, 0, height or 32),
+		BackgroundColor3 = T.Field,
+		BackgroundTransparency = 1,
+		BorderSizePixel = 0,
+		LayoutOrder = nextOrder(),
+		ZIndex = 2,
+		Parent = page,
+	}, { corner(4) })
+end
+
+local function rowLabel(parent, text, width)
+	return make("TextLabel", {
+		Size = UDim2.new(width or 0.6, -4, 1, 0),
+		Position = UDim2.fromOffset(2, 0),
+		BackgroundTransparency = 1,
+		Font = Enum.Font.GothamMedium,
+		TextSize = 15,
+		TextXAlignment = Enum.TextXAlignment.Left,
+		TextColor3 = T.Text,
+		TextTruncate = Enum.TextTruncate.AtEnd,
+		Text = text,
+		ZIndex = 3,
+		Parent = parent,
+	})
+end
+
+local function boxify(r)
+	r.BackgroundTransparency = 0
+	r.BackgroundColor3 = T.Field
+	local s = stroke(T.Stroke, 1, 0)
+	s.Parent = r
+	return s
+end
+
+local refreshers = {}
+
+-- row with a switch on the right
+local function toggle(page, text, get, set)
+	local r = row(page)
+	rowLabel(r, text, 0.8)
+	local track = make("Frame", { Size = UDim2.fromOffset(42, 22), Position = UDim2.new(1, -44, 0.5, -11), BackgroundColor3 = T.Off, BorderSizePixel = 0, ZIndex = 3, Parent = r }, { corner(11) })
+	local trackStroke = stroke(T.Accent, 1, 1)
+	trackStroke.Parent = track
+	local knob = make("Frame", { Size = UDim2.fromOffset(16, 16), Position = UDim2.fromOffset(3, 3), BackgroundColor3 = T.KnobOff, BorderSizePixel = 0, ZIndex = 4, Parent = track }, { corner(8) })
+	local hit = make("TextButton", { Size = UDim2.fromScale(1, 1), BackgroundTransparency = 1, Text = "", ZIndex = 5, Parent = r })
+	local function refresh()
+		local on = get()
+		track.BackgroundColor3 = on and T.Accent or T.Off
+		trackStroke.Transparency = on and 0.4 or 1
+		knob.BackgroundColor3 = on and T.KnobOn or T.KnobOff
+		knob.Position = on and UDim2.fromOffset(23, 3) or UDim2.fromOffset(3, 3)
+	end
+	table.insert(connections, hit.MouseButton1Click:Connect(function()
+		set(not get())
+		refresh()
+	end))
+	table.insert(refreshers, refresh)
+	refresh()
+	return r
+end
+
+-- click-to-open list. getItems() returns { {text, right, isOn(), onClick()} }.
+-- rebuildKey() changes -> the list is rebuilt (e.g. another world). closeOnPick for single choice.
+local function dropList(page, getHeader, getItems, rebuildKey, closeOnPick)
+	local r = row(page, 34)
+	local s = boxify(r)
+	local label = make("TextLabel", {
+		Size = UDim2.new(1, -40, 1, 0),
+		Position = UDim2.fromOffset(12, 0),
+		BackgroundTransparency = 1,
+		Font = Enum.Font.GothamMedium,
+		TextSize = 15,
+		TextXAlignment = Enum.TextXAlignment.Left,
+		TextColor3 = T.Text,
+		TextTruncate = Enum.TextTruncate.AtEnd,
+		RichText = true,
+		Text = "",
+		ZIndex = 3,
+		Parent = r,
+	})
+	local arrow = make("TextLabel", {
+		Size = UDim2.fromOffset(24, 34),
+		Position = UDim2.new(1, -30, 0, 0),
+		BackgroundTransparency = 1,
+		Font = Enum.Font.GothamBold,
+		TextSize = 15,
+		TextColor3 = T.Accent,
+		Text = "<",
+		Rotation = -90,
+		ZIndex = 3,
+		Parent = r,
+	})
+	local hit = make("TextButton", { Size = UDim2.fromScale(1, 1), BackgroundTransparency = 1, Text = "", ZIndex = 4, Parent = r })
+	local listFrame = make("Frame", {
+		Size = UDim2.new(1, 0, 0, 0),
+		AutomaticSize = Enum.AutomaticSize.Y,
+		BackgroundColor3 = T.Field,
+		BorderSizePixel = 0,
+		Visible = false,
+		LayoutOrder = nextOrder(),
+		ZIndex = 2,
+		Parent = page,
+	}, {
+		corner(4),
+		make("UIListLayout", { Padding = UDim.new(0, 2), SortOrder = Enum.SortOrder.LayoutOrder }),
+		make("UIPadding", { PaddingTop = UDim.new(0, 6), PaddingBottom = UDim.new(0, 6), PaddingLeft = UDim.new(0, 8), PaddingRight = UDim.new(0, 8) }),
+	})
+	stroke(T.Stroke, 1, 0).Parent = listFrame
+
+	local open, builtFor = false, nil
+	local rowRefreshers = {}
+	local function refreshHeader()
+		label.Text = getHeader()
+		arrow.Rotation = open and 90 or -90
+	end
+	local function rebuild()
+		for _, c in ipairs(listFrame:GetChildren()) do
+			if c:IsA("TextButton") then
+				c:Destroy()
+			end
+		end
+		rowRefreshers = {}
+		builtFor = rebuildKey and rebuildKey() or true
+		for i, item in ipairs(getItems()) do
+			local b = make("TextButton", {
+				Size = UDim2.new(1, 0, 0, 28),
+				BackgroundColor3 = T.Tint,
+				BackgroundTransparency = 1,
+				AutoButtonColor = false,
+				Text = "",
+				LayoutOrder = i,
+				ZIndex = 3,
+				Parent = listFrame,
+			}, { corner(4) })
+			local box = make("Frame", { Size = UDim2.fromOffset(14, 14), Position = UDim2.new(0, 4, 0.5, -7), BackgroundColor3 = T.Off, BorderSizePixel = 0, ZIndex = 4, Parent = b }, { corner(closeOnPick and 7 or 3) })
+			stroke(T.Accent, 1, 0.4).Parent = box
+			make("TextLabel", {
+				Size = UDim2.new(1, -110, 1, 0),
+				Position = UDim2.fromOffset(26, 0),
+				BackgroundTransparency = 1,
+				Font = Enum.Font.GothamMedium,
+				TextSize = 14,
+				TextXAlignment = Enum.TextXAlignment.Left,
+				TextColor3 = T.Text,
+				TextTruncate = Enum.TextTruncate.AtEnd,
+				RichText = true,
+				Text = item.text,
+				ZIndex = 4,
+				Parent = b,
+			})
+			make("TextLabel", {
+				Size = UDim2.fromOffset(80, 28),
+				Position = UDim2.new(1, -84, 0, 0),
+				BackgroundTransparency = 1,
+				Font = Enum.Font.Code,
+				TextSize = 13,
+				TextXAlignment = Enum.TextXAlignment.Right,
+				TextColor3 = T.Dim,
+				Text = item.right or "",
+				ZIndex = 4,
+				Parent = b,
+			})
+			local function refresh()
+				box.BackgroundColor3 = item.isOn() and T.Accent or T.Off
+			end
+			table.insert(connections, b.MouseEnter:Connect(function()
+				b.BackgroundTransparency = 0
+			end))
+			table.insert(connections, b.MouseLeave:Connect(function()
+				b.BackgroundTransparency = 1
+			end))
+			table.insert(connections, b.MouseButton1Click:Connect(function()
+				item.onClick()
+				for _, f in ipairs(rowRefreshers) do
+					f()
+				end
+				if closeOnPick then
+					open = false
+					listFrame.Visible = false
+				end
+				refreshHeader()
+			end))
+			table.insert(rowRefreshers, refresh)
+			refresh()
+		end
+	end
+	table.insert(connections, hit.MouseEnter:Connect(function()
+		s.Color = T.Accent
+	end))
+	table.insert(connections, hit.MouseLeave:Connect(function()
+		s.Color = T.Stroke
+	end))
+	table.insert(connections, hit.MouseButton1Click:Connect(function()
+		open = not open
+		if open and builtFor ~= (rebuildKey and rebuildKey() or true) then
+			rebuild()
+		end
+		listFrame.Visible = open
+		refreshHeader()
+	end))
+	table.insert(refreshers, function()
+		if open and rebuildKey and builtFor ~= rebuildKey() then
+			rebuild()
+		end
+		refreshHeader()
+	end)
+	refreshHeader()
+	return r
+end
+
+-- progressive bar, left (min) to right (max); click or drag
+local function slider(page, text, min, max, get, set)
+	local r = row(page, 46)
+	boxify(r)
+	local label = rowLabel(r, "", 1)
+	label.Size = UDim2.new(1, -24, 0, 22)
+	label.Position = UDim2.fromOffset(12, 3)
+	label.RichText = true
+	local track = make("Frame", { Size = UDim2.new(1, -24, 0, 6), Position = UDim2.new(0, 12, 0, 30), BackgroundColor3 = T.Off, BorderSizePixel = 0, ZIndex = 3, Parent = r }, { corner(3) })
+	local fill = make("Frame", { Size = UDim2.fromScale(0, 1), BackgroundColor3 = T.Accent, BorderSizePixel = 0, ZIndex = 4, Parent = track }, { corner(3) })
+	local knob = make("Frame", { Size = UDim2.fromOffset(12, 12), AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromScale(0, 0.5), BackgroundColor3 = T.KnobOn, BorderSizePixel = 0, ZIndex = 5, Parent = track }, { corner(6) })
+	local hit = make("TextButton", { Size = UDim2.new(1, 0, 0, 24), Position = UDim2.new(0, 0, 0, 22), BackgroundTransparency = 1, Text = "", ZIndex = 6, Parent = r })
+	local function refresh()
+		local v = get()
+		local a = (v - min) / math.max(max - min, 1)
+		fill.Size = UDim2.fromScale(a, 1)
+		knob.Position = UDim2.fromScale(a, 0.5)
+		label.Text = text(v)
+	end
+	local dragging = false
+	local function apply(x)
+		local a = math.clamp((x - track.AbsolutePosition.X) / math.max(track.AbsoluteSize.X, 1), 0, 1)
+		set(math.floor(min + a * (max - min) + 0.5))
+		refresh()
+	end
+	table.insert(connections, hit.InputBegan:Connect(function(input)
+		if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+			dragging = true
+			apply(input.Position.X)
+		end
+	end))
+	table.insert(connections, UserInputService.InputChanged:Connect(function(input)
+		if dragging and (input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch) then
+			apply(input.Position.X)
+		end
+	end))
+	table.insert(connections, UserInputService.InputEnded:Connect(function(input)
+		if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+			dragging = false
+		end
+	end))
+	table.insert(refreshers, refresh)
+	refresh()
+	return r
+end
+
+local function info(page, getText)
+	local r = row(page, 30)
+	boxify(r)
+	local l = rowLabel(r, "", 1)
+	l.Size = UDim2.new(1, -24, 1, 0)
+	l.Position = UDim2.fromOffset(12, 0)
+	l.Font = Enum.Font.Code
+	l.TextSize = 13
+	l.TextColor3 = T.Dim
+	l.RichText = true
+	table.insert(refreshers, function()
+		l.Text = getText()
+	end)
+	return l
+end
+
+-- key picker: click, then press any keyboard key (Esc cancels). Mouse buttons are ignored.
+local GAME_KEYS = { LeftShift = "game Sprint" }
+local function keybind(page, text, get, set)
+	local r = row(page)
+	rowLabel(r, text, 0.6)
+	local btn = make("TextButton", {
+		Size = UDim2.fromOffset(150, 26),
+		Position = UDim2.new(1, -152, 0.5, -13),
+		BackgroundColor3 = T.Off,
+		BorderSizePixel = 0,
+		Font = Enum.Font.GothamBold,
+		TextSize = 13,
+		TextColor3 = T.Text,
+		AutoButtonColor = false,
+		ZIndex = 4,
+		Parent = r,
+	}, { corner(6) })
+	local btnStroke = stroke(T.Accent, 1, 0.5)
+	btnStroke.Parent = btn
+	local function refresh()
+		if bindingKey then
+			btn.Text = "press a key..."
+			btn.TextColor3 = T.Accent
+		else
+			local name = get()
+			btn.Text = GAME_KEYS[name] and (name .. " (" .. GAME_KEYS[name] .. ")") or name
+			btn.TextColor3 = T.Text
+		end
+	end
+	table.insert(connections, btn.MouseButton1Click:Connect(function()
+		bindingKey = true
+		refresh()
+	end))
+	table.insert(connections, UserInputService.InputBegan:Connect(function(input)
+		if not bindingKey or input.UserInputType ~= Enum.UserInputType.Keyboard then
+			return
+		end
+		if input.KeyCode ~= Enum.KeyCode.Escape and input.KeyCode ~= Enum.KeyCode.Unknown then
+			set(input.KeyCode.Name)
+		end
+		task.defer(function()
+			bindingKey = false -- after this frame, so the same press does not also hide the HUD
+			refresh()
+		end)
+	end))
+	table.insert(refreshers, refresh)
+	refresh()
+	return r
+end
+
+---------------------------------------------------------------------------------------------------
+-- Pages (built one at a time, as approved)
+---------------------------------------------------------------------------------------------------
+
+-- Auto Farm
+local farmPage = newPage("Auto Farm", 1)
+section(farmPage, "Auto Farm")
+toggle(farmPage, "Auto Farm", function()
+	return S.autoFarm
+end, function(v)
+	S.autoFarm = v
+end)
+
+-- Select Type (movement)
+dropList(farmPage, function()
+	return 'Select Type: <font color="#FF2A3D">' .. S.moveType .. "</font>"
+end, function()
+	local items = {}
+	for _, t in ipairs({ "Walk", "Tween Teleport" }) do
+		table.insert(items, {
+			text = t,
+			right = t == "Tween Teleport" and "(not built yet)" or "",
+			isOn = function()
+				return S.moveType == t
+			end,
+			onClick = function()
+				S.moveType = t
+			end,
+		})
+	end
+	return items
+end, nil, true)
+
+toggle(farmPage, "Dash + Jump on long stretches", function()
+	return S.dashBoost
+end, function(v)
+	S.dashBoost = v
+end)
+
+-- Select Mob (multi; empty = all)
+dropList(farmPage, function()
+	local picked = {}
+	for n in pairs(S.selectedMobs) do
+		table.insert(picked, n)
+	end
+	table.sort(picked)
+	local txt = #picked == 0 and "All enemies" or table.concat(picked, ", ")
+	return 'Select Mob: <font color="#FF2A3D">' .. txt .. "</font>"
+end, function()
+	local items = {}
+	for _, e in ipairs(worldMobTypes()) do
+		local lvl = e.minLvl == e.maxLvl and ("Lv " .. e.minLvl) or string.format("Lv %d-%d", e.minLvl, e.maxLvl)
+		table.insert(items, {
+			text = e.name,
+			right = string.format("%s  %d HP", lvl, e.maxHp),
+			isOn = function()
+				return S.selectedMobs[e.name] == true
+			end,
+			onClick = function()
+				S.selectedMobs[e.name] = not S.selectedMobs[e.name] or nil
+			end,
+		})
+	end
+	return items
+end, function()
+	return tostring(currentWorld())
+end, false)
+
+-- Select Priority
+dropList(farmPage, function()
+	return 'Priority: <font color="#FF2A3D">' .. S.priority .. "</font>"
+end, function()
+	local items = {}
+	local desc = { Strongest = "most HP first", Weakest = "least HP first", Nearest = "closest first" }
+	for _, p in ipairs({ "Strongest", "Weakest", "Nearest" }) do
+		table.insert(items, {
+			text = p,
+			right = desc[p],
+			isOn = function()
+				return S.priority == p
+			end,
+			onClick = function()
+				S.priority = p
+			end,
+		})
+	end
+	return items
+end, nil, true)
+
+info(farmPage, function()
+	return string.format("FARM :: %s", S.farmStatus)
+end)
+info(farmPage, function()
+	return string.format("orders %d  |  kills %d  |  dashes %d  |  ult %s", S.engages, S.kills, S.dashes, S.ultStatus)
+end)
+
+-- Misc
+local miscPage = newPage("Misc", 2)
+section(miscPage, "Auto Ult")
+toggle(miscPage, "Auto Ult (equipped champions' abilities)", function()
+	return S.autoUlt
+end, function(v)
+	S.autoUlt = v
+end)
+info(miscPage, function()
+	return string.format("ULT :: %s  |  total %d", S.ultStatus, S.ultsUsed)
+end)
+
+-- Config
+local configPage = newPage("Config", 3)
+section(configPage, "Interface")
+keybind(configPage, "Hide / show HUD key", function()
+	return Settings.hideKey
+end, function(name)
+	Settings.hideKey = name
+	saveSettings()
+end)
+info(configPage, function()
+	return string.format('Press <font color="#FF2A3D">%s</font> to hide or show the HUD. Saved for next time.', Settings.hideKey)
+end)
+
+selectPage("Auto Farm")
+
+-- header buttons
+table.insert(connections, closeBtn.MouseButton1Click:Connect(function()
+	holder.Visible = false
+end))
+table.insert(connections, unloadBtn.MouseButton1Click:Connect(function()
+	genv.ACX_Hub.Destroy()
+end))
+table.insert(connections, UserInputService.InputBegan:Connect(function(input, gpe)
+	if not gpe and not bindingKey and input.KeyCode.Name == Settings.hideKey then
+		holder.Visible = not holder.Visible
+	end
+end))
+
+-- status bar
+task.spawn(function()
+	while not stopped do
+		for _, r in ipairs(refreshers) do
+			pcall(r)
+		end
+		local ls = LocalPlayer:FindFirstChild("leaderstats")
+		local gold = ls and ls:FindFirstChild("Gold")
+		local gems = ls and ls:FindFirstChild("Gems")
+		badge.Text = S.autoFarm and "● SYS: FARM" or (S.autoUlt and "● SYS: ULT" or "● SYS: IDLE")
+		statusBar.Text = string.format(
+			'<font color="#FF2A3D">▸</font> Gold %s  |  Gems %s  |  %s',
+			gold and tostring(gold.Value) or "?",
+			gems and tostring(gems.Value) or "?",
+			tostring(LocalPlayer:GetAttribute("OverworldWorldId") or LocalPlayer:GetAttribute("MapId") or "?")
+		)
+		task.wait(0.5)
+	end
+end)
+
+gui.Parent = guiParent
+
+local api = {}
+api.State = S
+function api.Destroy()
+	if stopped then
+		return
+	end
+	S.autoUlt = false
+	S.autoFarm = false
+	pcall(Walker.stop)
+	stopped = true
+	for _, c in ipairs(connections) do
+		pcall(function()
+			c:Disconnect()
+		end)
+	end
+	table.clear(connections)
+	pcall(function()
+		gui:Destroy()
+	end)
+	if genv.ACX_Hub == api then
+		genv.ACX_Hub = nil
+	end
+end
+api.Stop = api.Destroy
+genv.ACX_Hub = api
+
+print("[ACX] Hub " .. VERSION .. " loaded (" .. Settings.hideKey .. " hides/shows UI)")
+return api

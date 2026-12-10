@@ -26,7 +26,7 @@ if genv.ACX_Hub and genv.ACX_Hub.Destroy then
 	pcall(genv.ACX_Hub.Destroy)
 end
 
-local VERSION = "v0.5"
+local VERSION = "v0.6"
 
 -- read before any require(): requiring game modules drops this thread's identity (gethui -> nil)
 local guiParent = (gethui and gethui()) or game:GetService("CoreGui")
@@ -48,6 +48,10 @@ local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local Services = ReplicatedStorage:WaitForChild("Client"):WaitForChild("services")
 local AbilityService = require(Services:WaitForChild("ClientChampionAbilityService"))
 local RosterService = require(Services:WaitForChild("ClientRosterService"))
+local DataService = require(Services:WaitForChild("ClientDataService"))
+local HubWarpService = require(Services:WaitForChild("ClientHubWarpService"))
+local PurchaseService = require(Services:WaitForChild("ClientPurchaseService"))
+local LiveEventService = require(Services:WaitForChild("ClientLiveEventService"))
 local Fusion = require(ReplicatedStorage:WaitForChild("Packages"):WaitForChild("Fusion"))
 local World = require(ReplicatedStorage:WaitForChild("Shared"):WaitForChild("ecs"):WaitForChild("world"))
 local Comp = require(ReplicatedStorage.Shared:WaitForChild("Components"))
@@ -55,6 +59,16 @@ local Packs = require(ReplicatedStorage.Shared:WaitForChild("combat"):WaitForChi
 local HostileFocus = require(ReplicatedStorage.Client:WaitForChild("HostileFocus"))
 local Replicator = require(ReplicatedStorage.Client:WaitForChild("replicator"))
 local Network = require(ReplicatedStorage:WaitForChild("Network"))
+local BannerConfig = require(ReplicatedStorage.Config:WaitForChild("BannerConfig"))
+local ChampionStorageConfig = require(ReplicatedStorage.Config:WaitForChild("ChampionStorageConfig"))
+local SeasonPass = require(ReplicatedStorage.Config:WaitForChild("SeasonPass"))
+local OverworldMode = require(ReplicatedStorage.Config:WaitForChild("OverworldMode"))
+local BannerRules = require(ReplicatedStorage.Shared:WaitForChild("BannerRules"))
+local SummonStand = require(ReplicatedStorage.Shared:WaitForChild("SummonStand"))
+local RepairRules = require(ReplicatedStorage.Shared:WaitForChild("RepairRules"))
+local VipPass = require(ReplicatedStorage.Shared:WaitForChild("VipPass"))
+local LiveEvents = require(ReplicatedStorage.Shared:WaitForChild("LiveEvents"))
+local MapGround = require(ReplicatedStorage.Shared:WaitForChild("utils"):WaitForChild("MapGround"))
 restoreIdentity()
 
 local Players = game:GetService("Players")
@@ -73,11 +87,23 @@ local S = {
 	farmStatus = "Off",
 	engages = 0,
 	kills = 0,
+
+	autoStar = false,
+	starBanner = "alien",
+	starCount = 10,
+	starDelay = 3,
+	starAutoWarp = true,
+	starStatus = "Off",
+	starPulls = 0,
+	starChamps = 0,
 }
 
 -- the game's own order range (CombatConfig.ATTACK_ORDER.MAX_DISTANCE = 120, flat XZ distance
--- from the character to the pack centroid). The hub orders at 110 to stay under the server check.
+-- from the character to the pack centroid). The hub orders at 110 and keeps walking up to 25 studs
+-- so the champions stay close and start hitting faster.
 local ORDER_RANGE = 110
+local CLOSE_RANGE = 25
+local TWEEN_SPEED = 72 -- safely below MovementConfig.DASH_SPEED (90)
 
 local function equippedUids()
 	local ok, roster = pcall(Fusion.peek, RosterService.ActiveRoster)
@@ -113,6 +139,156 @@ task.spawn(function()
 			S.ultStatus = S.autoFarm and "Auto (farm): waiting for a fight" or "Off"
 		end
 		task.wait(0.5)
+	end
+end)
+
+---------------------------------------------------------------------------------------------------
+-- Auto Star (Banner Summon)
+-- Respects server-side distance and rate checks:
+--   * Only invokes PullFromBanner when within SummonStand.UNLOCK_REACH (24 studs) of a stand.
+--   * If further away and Auto Warp is on, uses ClientHubWarpService.Warp("Summon") (the game's
+--     own server-authoritative HubWarp_Request) — never writes CFrame or WalkSpeed.
+--   * Enforces a human-rate delay (>= 2s, default 3s) after each InvokeServer returns, matching
+--     the game's own Auto-Skip cutscene cadence.
+---------------------------------------------------------------------------------------------------
+
+local function isNearBannerStand()
+	local ch = LocalPlayer.Character
+	local hrp = ch and ch:FindFirstChild("HumanoidRootPart")
+	if not hrp then
+		return false
+	end
+	local cityStand = SummonStand.cityBanner()
+	if cityStand and SummonStand.isWithinReach(cityStand, hrp.Position) then
+		return true
+	end
+	local worldId = LocalPlayer:GetAttribute("OverworldWorldId")
+	if type(worldId) == "string" then
+		local areaStand = SummonStand.areaBanner(worldId)
+		if areaStand and SummonStand.isWithinReach(areaStand, hrp.Position) then
+			return true
+		end
+	end
+	return false
+end
+
+local function waitStarSlice(seconds)
+	local deadline = os.clock() + seconds
+	while not stopped and S.autoStar and os.clock() < deadline do
+		task.wait(0.25)
+	end
+end
+
+task.spawn(function()
+	while not stopped do
+		if not S.autoStar then
+			S.starStatus = "Off"
+			task.wait(0.5)
+			continue
+		end
+
+		if workspace:GetAttribute(SeasonPass.LIVE_ATTRIBUTE) == nil then
+			S.starStatus = "Waiting for game data..."
+			waitStarSlice(1)
+			continue
+		end
+
+		local bannerId = S.starBanner
+		local cfg = BannerConfig[bannerId]
+		if not cfg then
+			S.starStatus = "Invalid banner: " .. tostring(bannerId)
+			waitStarSlice(1)
+			continue
+		end
+
+		local prog = {
+			cleared = Fusion.peek(DataService.Fusion.ClearedBosses),
+			unlocked = Fusion.peek(DataService.Fusion.UnlockedBanners),
+			tutorialStep = Fusion.peek(DataService.Fusion.TutorialStep),
+		}
+		if not BannerRules.isUnlocked(bannerId, prog) then
+			S.starStatus = "Banner locked: " .. tostring(bannerId)
+			waitStarSlice(1.5)
+			continue
+		end
+
+		local champs = Fusion.peek(DataService.Fusion.Champions) or {}
+		local cap = Fusion.peek(DataService.Fusion.ChampionStorageCapacity)
+		if not ChampionStorageConfig.canSummon(champs, cap) then
+			S.starStatus = "Storage full"
+			waitStarSlice(2)
+			continue
+		end
+
+		local items = Fusion.peek(DataService.Fusion.Items) or {}
+		local currency = cfg.pullCurrency or "gems"
+		local balance = items[currency] or 0
+		local ownsVip = (Fusion.peek(PurchaseService.OwnedPasses) or {})[VipPass.KEY] == true
+		local liveMult = LiveEvents.multiplier(Fusion.peek(LiveEventService.Running), "banner_pull_cost", bannerId)
+		local extraPulls = RepairRules.extraPulls(
+			Fusion.peek(DataService.Fusion.Repaired),
+			Fusion.peek(DataService.Fusion.ExtraPulls)
+		)
+		local affordable = BannerRules.affordablePulls(cfg, balance, ownsVip, extraPulls, liveMult)
+		local count = math.min(math.max(1, math.floor(S.starCount)), affordable)
+		if count < 1 then
+			S.starStatus = "Not enough " .. tostring(currency)
+			waitStarSlice(2)
+			continue
+		end
+
+		if not isNearBannerStand() then
+			if not S.starAutoWarp then
+				S.starStatus = "Walk to Summon stand (>24 studs)"
+				waitStarSlice(1)
+				continue
+			end
+			if S.autoFarm then
+				S.autoFarm = false
+			end
+			if Fusion.peek(HubWarpService.Busy) then
+				S.starStatus = "Waiting for warp..."
+				waitStarSlice(0.5)
+				continue
+			end
+			S.starStatus = "Warping to Summon stand..."
+			local okWarp, started = pcall(HubWarpService.Warp, "Summon")
+			if not okWarp or not started then
+				S.starStatus = "Warp cooldown / busy, retrying..."
+				waitStarSlice(2)
+				continue
+			end
+			local warpDeadline = os.clock() + 12
+			while not stopped and S.autoStar and os.clock() < warpDeadline do
+				if not Fusion.peek(HubWarpService.Busy) and isNearBannerStand() then
+					break
+				end
+				task.wait(0.25)
+			end
+			if not isNearBannerStand() then
+				S.starStatus = "Warp did not reach stand"
+				waitStarSlice(2)
+				continue
+			end
+			waitStarSlice(0.5)
+			if not S.autoStar or stopped then
+				continue
+			end
+		end
+
+		S.starStatus = string.format("Summoning %dx %s...", count, bannerId)
+		local ok, res = pcall(function()
+			return Network.PullFromBanner:InvokeServer(bannerId, count, nil)
+		end)
+		if ok and type(res) == "table" and type(res.results) == "table" then
+			S.starPulls += 1
+			S.starChamps += #res.results
+			S.starStatus = string.format("Summoned %dx (%s)", #res.results, bannerId)
+			waitStarSlice(math.max(2, S.starDelay))
+		else
+			S.starStatus = "Pull failed: " .. tostring(res)
+			waitStarSlice(math.max(4, S.starDelay))
+		end
 	end
 end)
 
@@ -264,8 +440,10 @@ local Walker = {
 	computing = false,
 	pathAt = 0,
 	lastPos = nil,
+	stuckOrigin = nil,
 	stuckSince = nil,
 	lastDash = 0,
+	lastClimbJump = 0,
 	noBoostWithin = 0, -- no dash when closer than this to the goal (set by the farm)
 }
 
@@ -342,11 +520,11 @@ function Walker.step(goal, noBoostWithin)
 	Walker.noBoostWithin = noBoostWithin or 0
 	if not Walker.active then
 		Walker.active = true
-		Walker.waypoints, Walker.pathGoal, Walker.stuckSince, Walker.lastPos = nil, nil, nil, nil
+		Walker.waypoints, Walker.pathGoal, Walker.stuckSince, Walker.stuckOrigin, Walker.lastPos = nil, nil, nil, nil, nil
 	end
 end
 
-table.insert(connections, RunService.Heartbeat:Connect(function()
+table.insert(connections, RunService.Heartbeat:Connect(function(dt)
 	if not Walker.active or not Walker.goal then
 		return
 	end
@@ -374,7 +552,7 @@ table.insert(connections, RunService.Heartbeat:Connect(function()
 			local nextWp = wps[Walker.index + 1]
 			local passed = nextWp and flatDist(nextWp.Position, pos) < flatDist(nextWp.Position, wp.Position)
 			if d < 6 or passed then
-				if wp.Action == Enum.PathWaypointAction.Jump then
+				if S.moveType == "Walk" and wp.Action == Enum.PathWaypointAction.Jump then
 					hum.Jump = true
 				end
 				Walker.index += 1
@@ -385,40 +563,75 @@ table.insert(connections, RunService.Heartbeat:Connect(function()
 		end
 		if wp then
 			target = wp.Position
-			if wp.Action == Enum.PathWaypointAction.Jump and flatDist(wp.Position, pos) < 8 then
+			if S.moveType == "Walk" and wp.Action == Enum.PathWaypointAction.Jump and flatDist(wp.Position, pos) < 8 then
 				hum.Jump = true
 			end
 		end
 	end
+
+	if S.moveType == "Tween Teleport" then
+		local flatVec = Vector3.new(target.X - pos.X, 0, target.Z - pos.Z)
+		local flatMag = flatVec.Magnitude
+		if flatMag > 0.25 then
+			local stepDist = math.min(TWEEN_SPEED * math.min(dt, 0.05), flatMag)
+			local dir = flatVec / flatMag
+			local nextXZ = Vector3.new(pos.X + dir.X * stepDist, pos.Y, pos.Z + dir.Z * stepDist)
+			local standHeight = hum.HipHeight + root.Size.Y / 2
+			local ground = MapGround.find(nextXZ, { above = 14, below = 28, exclude = { LocalPlayer.Character } })
+			local nextY = ground and (ground.Position.Y + standHeight) or pos.Y
+			local nextPos = Vector3.new(nextXZ.X, nextY, nextXZ.Z)
+			root.AssemblyLinearVelocity = Vector3.zero
+			root.AssemblyAngularVelocity = Vector3.zero
+			root.CFrame = CFrame.lookAt(nextPos, Vector3.new(target.X, nextY, target.Z))
+		end
+		Walker.lastPos = root.Position
+		return
+	end
+
 	hum:MoveTo(target)
 
-	-- boost: jump, then the game's Dash in the air (dash + glide) on a long straight stretch
-	if S.dashBoost and DashMod and now - Walker.lastDash > 1.2 and not DashMod.IsActive() then
+	-- climb jump: if the target/waypoint is higher (hill/mountain), jump periodically to climb
+	if (target.Y - pos.Y > 3.5 or goal.Y - pos.Y > 6) and now - Walker.lastClimbJump > 0.55 then
+		Walker.lastClimbJump = now
+		hum.Jump = true
+	end
+
+	-- boost: chain the game's Dash (DASH_DURATION = 0.5s) on straight stretches, ground or air
+	if S.dashBoost and DashMod and now - Walker.lastDash > 0.55 and not DashMod.IsActive() then
 		local toGoal = flatDist(goal, pos)
-		if toGoal > Walker.noBoostWithin + 60 and straightRunAhead(pos) > 55 then
+		if toGoal > Walker.noBoostWithin + 25 and straightRunAhead(pos) > 25 then
 			local st = hum:GetState()
 			if st == Enum.HumanoidStateType.Running or st == Enum.HumanoidStateType.RunningNoPhysics then
 				Walker.lastDash = now
 				hum.Jump = true
-				task.delay(0.18, function()
+				task.delay(0.12, function()
 					if Walker.active and S.dashBoost then
 						pcall(DashMod.RequestDash)
 						S.dashes += 1
 					end
 				end)
+			elseif st == Enum.HumanoidStateType.Freefall or st == Enum.HumanoidStateType.Jumping then
+				Walker.lastDash = now
+				pcall(DashMod.RequestDash)
+				S.dashes += 1
 			end
 		end
 	end
 
-	-- stuck: under 1 stud in 1.5 s -> jump once and re-path
-	if Walker.lastPos and (pos - Walker.lastPos).Magnitude < 0.05 then
-		Walker.stuckSince = Walker.stuckSince or now
-		if now - Walker.stuckSince > 1.5 then
-			hum.Jump = true
-			Walker.pathGoal, Walker.stuckSince = nil, nil
-		end
-	else
-		Walker.stuckSince = nil
+	-- stuck: moved less than 2 studs from anchor in 1.2 s -> jump (+ double jump) and re-path
+	if not Walker.stuckOrigin then
+		Walker.stuckOrigin, Walker.stuckSince = pos, now
+	elseif (pos - Walker.stuckOrigin).Magnitude >= 2 then
+		Walker.stuckOrigin, Walker.stuckSince = pos, now
+	elseif now - Walker.stuckSince > 1.2 then
+		hum.Jump = true
+		task.delay(0.2, function()
+			if Walker.active and hum and hum.Parent and hum.Health > 0 then
+				hum.Jump = true
+			end
+		end)
+		Walker.pathGoal = nil
+		Walker.stuckOrigin, Walker.stuckSince = pos, now
 	end
 	Walker.lastPos = pos
 end))
@@ -430,7 +643,7 @@ end))
 -- Drops are claimed by the game itself (ClaimDrop, magnet 15 / autoCollect).
 ---------------------------------------------------------------------------------------------------
 
-local farm = { target = nil, label = "", orderedAt = 0, pickedAt = 0, skip = {}, walking = false }
+local farm = { target = nil, label = "", orderedAt = 0, pickedAt = 0, skip = {}, walking = false, wasFighting = false, lastWorld = nil }
 
 local function scorePack(info, rootPos)
 	if S.priority == "Strongest" then
@@ -468,14 +681,6 @@ task.spawn(function()
 				S.farmStatus = "Off"
 				return
 			end
-			if S.moveType ~= "Walk" then
-				if farm.walking then
-					Walker.stop()
-					farm.walking = false
-				end
-				S.farmStatus = "Tween Teleport is not built yet: pick Walk"
-				return
-			end
 			local root, hum = myRoot()
 			if not root or not hum or hum.Health <= 0 then
 				S.farmStatus = "Waiting for the character"
@@ -492,10 +697,24 @@ task.spawn(function()
 				return
 			end
 
+			local world = currentWorld()
+			if world and farm.lastWorld and world ~= farm.lastWorld then
+				table.clear(S.selectedMobs)
+				table.clear(farm.skip)
+				farm.target = nil
+				farm.wasFighting = false
+			end
+			if world then
+				farm.lastWorld = world
+			end
+
 			-- target finished?
 			if farm.target and not packAlive(farm.target) then
-				S.kills += 1
+				if farm.wasFighting then
+					S.kills += 1
+				end
 				farm.target = nil
+				farm.wasFighting = false
 			end
 			-- a fight we did not pick (an enemy pulled us): finish it first
 			if not farm.target then
@@ -503,7 +722,7 @@ task.spawn(function()
 				if okF and focus and focus.packSet then
 					for p in pairs(focus.packSet) do
 						if packAlive(p) then
-							farm.target, farm.label, farm.pickedAt, farm.orderedAt = p, "enemy that engaged you", os.clock(), os.clock()
+							farm.target, farm.label, farm.pickedAt, farm.orderedAt, farm.wasFighting = p, "enemy that engaged you", os.clock(), os.clock(), true
 							break
 						end
 					end
@@ -519,7 +738,7 @@ task.spawn(function()
 					S.farmStatus = next(S.selectedMobs) and "No selected enemy alive in this world" or "No enemy in this world"
 					return
 				end
-				farm.target, farm.label, farm.pickedAt, farm.orderedAt = info.pack, info.label, os.clock(), 0
+				farm.target, farm.label, farm.pickedAt, farm.orderedAt, farm.wasFighting = info.pack, info.label, os.clock(), 0, false
 			end
 
 			local now = os.clock()
@@ -540,7 +759,11 @@ task.spawn(function()
 			local fighting = isFighting(farm.target)
 
 			if fighting then
-				if farm.walking then
+				farm.wasFighting = true
+				if dist > CLOSE_RANGE then
+					farm.walking = true
+					Walker.step(centroid, CLOSE_RANGE)
+				elseif farm.walking then
 					Walker.stop()
 					farm.walking = false
 				end
@@ -554,15 +777,15 @@ task.spawn(function()
 						farm.orderedAt = now
 					end
 				end
-				if farm.walking and dist <= ORDER_RANGE - 15 then
+				if farm.walking and dist <= CLOSE_RANGE then
 					Walker.stop()
 					farm.walking = false
 				end
 				S.farmStatus = string.format("Attacking %s (%.0f studs)", farm.label, dist)
 			end
-			if dist > ORDER_RANGE - 15 then
+			if dist > CLOSE_RANGE then
 				farm.walking = true
-				Walker.step(Vector3.new(centroid.X, root.Position.Y, centroid.Z), ORDER_RANGE)
+				Walker.step(centroid, CLOSE_RANGE)
 				if dist > ORDER_RANGE then
 					S.farmStatus = string.format("Walking to %s (%.0f studs)", farm.label, dist)
 				end
@@ -1310,7 +1533,7 @@ end, function()
 	for _, t in ipairs({ "Walk", "Tween Teleport" }) do
 		table.insert(items, {
 			text = t,
-			right = t == "Tween Teleport" and "(not built yet)" or "",
+			right = t == "Tween Teleport" and "~72 studs/s, ground" or "Path + Dash",
 			isOn = function()
 				return S.moveType == t
 			end,
@@ -1385,8 +1608,73 @@ info(farmPage, function()
 	return string.format("orders %d  |  kills %d  |  dashes %d  |  ult %s", S.engages, S.kills, S.dashes, S.ultStatus)
 end)
 
+-- Auto Star
+local starPage = newPage("Auto Star", 2)
+section(starPage, "Auto Star (Banner Summon)")
+toggle(starPage, "Auto Star", function()
+	return S.autoStar
+end, function(v)
+	S.autoStar = v
+end)
+toggle(starPage, "Auto Warp to Summon Stand (server warp)", function()
+	return S.starAutoWarp
+end, function(v)
+	S.starAutoWarp = v
+end)
+dropList(starPage, function()
+	local cfg = BannerConfig[S.starBanner]
+	local name = cfg and cfg.displayName or tostring(S.starBanner)
+	return 'Banner: <font color="#FF2A3D">' .. name .. " (" .. tostring(S.starBanner) .. ")</font>"
+end, function()
+	local items = {}
+	local prog = {
+		cleared = Fusion.peek(DataService.Fusion.ClearedBosses),
+		unlocked = Fusion.peek(DataService.Fusion.UnlockedBanners),
+		tutorialStep = Fusion.peek(DataService.Fusion.TutorialStep),
+	}
+	local ownsVip = (Fusion.peek(PurchaseService.OwnedPasses) or {})[VipPass.KEY] == true
+	local running = Fusion.peek(LiveEventService.Running)
+	for _, id in ipairs(BannerRules.orderedIds()) do
+		local cfg = BannerConfig[id]
+		local unlocked = BannerRules.isUnlocked(id, prog)
+		local mult = LiveEvents.multiplier(running, "banner_pull_cost", id)
+		local cost = cfg and BannerRules.pullCost(cfg, ownsVip, mult) or 50
+		table.insert(items, {
+			text = (cfg and cfg.displayName or id) .. " (" .. id .. ")",
+			right = unlocked and (tostring(cost) .. " gems") or "locked",
+			isOn = function()
+				return S.starBanner == id
+			end,
+			onClick = function()
+				S.starBanner = id
+			end,
+		})
+	end
+	return items
+end, nil, true)
+slider(starPage, function(v)
+	return 'Pulls per summon: <font color="#FF2A3D">' .. tostring(v) .. "x</font>"
+end, 1, 10, function()
+	return S.starCount
+end, function(v)
+	S.starCount = v
+end)
+slider(starPage, function(v)
+	return 'Delay between pulls: <font color="#FF2A3D">' .. tostring(v) .. "s</font> (human rate)"
+end, 2, 10, function()
+	return S.starDelay
+end, function(v)
+	S.starDelay = v
+end)
+info(starPage, function()
+	return string.format("STAR :: %s", S.starStatus)
+end)
+info(starPage, function()
+	return string.format("pulls %d  |  champions %d  |  banner %s", S.starPulls, S.starChamps, tostring(S.starBanner))
+end)
+
 -- Misc
-local miscPage = newPage("Misc", 2)
+local miscPage = newPage("Misc", 3)
 section(miscPage, "Auto Ult")
 toggle(miscPage, "Auto Ult (equipped champions' abilities)", function()
 	return S.autoUlt
@@ -1398,7 +1686,7 @@ info(miscPage, function()
 end)
 
 -- Config
-local configPage = newPage("Config", 3)
+local configPage = newPage("Config", 4)
 section(configPage, "Interface")
 keybind(configPage, "Hide / show HUD key", function()
 	return Settings.hideKey
@@ -1434,7 +1722,7 @@ task.spawn(function()
 		local ls = LocalPlayer:FindFirstChild("leaderstats")
 		local gold = ls and ls:FindFirstChild("Gold")
 		local gems = ls and ls:FindFirstChild("Gems")
-		badge.Text = S.autoFarm and "● SYS: FARM" or (S.autoUlt and "● SYS: ULT" or "● SYS: IDLE")
+		badge.Text = S.autoFarm and "● SYS: FARM" or (S.autoStar and "● SYS: STAR" or (S.autoUlt and "● SYS: ULT" or "● SYS: IDLE"))
 		statusBar.Text = string.format(
 			'<font color="#FF2A3D">▸</font> Gold %s  |  Gems %s  |  %s',
 			gold and tostring(gold.Value) or "?",
@@ -1455,6 +1743,7 @@ function api.Destroy()
 	end
 	S.autoUlt = false
 	S.autoFarm = false
+	S.autoStar = false
 	pcall(Walker.stop)
 	stopped = true
 	for _, c in ipairs(connections) do

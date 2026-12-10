@@ -1570,7 +1570,7 @@ task.spawn(function()
 								if type(itemId) == "string" and string.find(itemId, "MapPiece", 1, true) and not questState.foundItems[itemId] then
 									local pos = inst:IsA("Model") and inst:GetPivot().Position or (inst:IsA("BasePart") and inst.Position or nil)
 									if pos then
-										local d = flatDist(pos, root.Position)
+										local d = (pos - root.Position).Magnitude
 										if not bestDist or d < bestDist then
 											bestInst, bestId, bestPos, bestDist = inst, itemId, pos, d
 										end
@@ -1578,9 +1578,9 @@ task.spawn(function()
 								end
 							end
 							if bestInst and bestId and bestPos then
-								if bestDist > 12 then
+								if bestDist > 6 then
 									questState.walking = true
-									Walker.step(bestPos, 10, S.questMoveType)
+									Walker.step(bestPos, 4, S.questMoveType)
 									S.questStatus = string.format("Torn Map: moving to %s (%.0f studs)", bestId, bestDist)
 								else
 									if questState.walking then

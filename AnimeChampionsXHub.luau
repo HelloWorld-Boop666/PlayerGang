@@ -73,6 +73,7 @@ local QuestContext = require(Services:WaitForChild("ClientQuestContext"))
 local QuestLogic = require(ReplicatedStorage.Shared:WaitForChild("QuestLogic"))
 local ChestClaimants = require(ReplicatedStorage.Shared:WaitForChild("ChestClaimants"))
 local CharacterDefs = require(ReplicatedStorage.Shared:WaitForChild("CharacterDefs"))
+local QuestItems = require(ReplicatedStorage.Shared:WaitForChild("QuestItems"))
 restoreIdentity()
 
 local CollectionService = game:GetService("CollectionService")
@@ -1245,7 +1246,7 @@ end)
 -- Steps requiring instanced runs/boss/evolution are reported cleanly while continuing other lines.
 ---------------------------------------------------------------------------------------------------
 
-local questState = { target = nil, orderedAt = 0, walking = false, acceptBlocked = {} }
+local questState = { target = nil, orderedAt = 0, walking = false, acceptBlocked = {}, clearedAt = 0, foundItems = {} }
 
 local function questWorldProgressText()
 	local ok, ctx = pcall(Fusion.peek, QuestContext)
@@ -1356,23 +1357,52 @@ task.spawn(function()
 				return
 			end
 
-			-- Inside a Run / Boss place (e.g. PlaceId 79755351995296): fight all packs, then vote lobby
+			-- Inside a Run / Boss place (e.g. PlaceId 79755351995296): fight all packs, open chests, then vote lobby
 			local gs = ReplicatedStorage:FindFirstChild("GamemodeState")
 			if gs and not currentWorld() then
 				local label = tostring(gs:GetAttribute("StageLabel") or gs:GetAttribute("ActivityId") or "Run")
 				local packs = worldPacks()
 				if #packs > 0 then
 					runHadMob = true
+					questState.clearedAt = 0
 					runQuestCombat(root.Position, nil, label)
 					return
 				end
-				if questState.walking then
-					Walker.stop()
-					questState.walking = false
-				end
 				local rem = gs:GetAttribute("EnemiesRemaining")
 				if runHadMob or rem == 0 then
-					S.questStatus = label .. " cleared! Voting to return to overworld..."
+					if questState.clearedAt == 0 then
+						questState.clearedAt = os.clock()
+					end
+					local chest, chestId, chestPos, chestDist = findOpenableChest(root.Position)
+					if chest and chestId and chestPos then
+						if chestDist > 12 then
+							questState.walking = true
+							Walker.step(chestPos, 10, S.questMoveType)
+							S.questStatus = string.format("%s: moving to chest (%.0f studs)", label, chestDist)
+							return
+						end
+						if questState.walking then
+							Walker.stop()
+							questState.walking = false
+						end
+						S.questStatus = label .. ": opening chest..."
+						bossState.openedChests[chestId] = true
+						pcall(function()
+							Network.OpenChest:FireServer(chestId)
+						end)
+						task.wait(1.0)
+						return
+					end
+					if questState.walking then
+						Walker.stop()
+						questState.walking = false
+					end
+					local anyOpened = next(bossState.openedChests) ~= nil
+					if os.clock() - questState.clearedAt < (anyOpened and 1.2 or 4.5) then
+						S.questStatus = label .. (anyOpened and ": finishing chest..." or ": waiting for chest...")
+						return
+					end
+					S.questStatus = label .. " cleared! Voting Return..."
 					pcall(function()
 						Network.MatchResults_SetVote:FireServer("lobby", 1)
 					end)
@@ -1531,6 +1561,44 @@ task.spawn(function()
 							return
 						elseif qid == "bounty_hunter_quests_2" then
 							runQuestCombat(root.Position, "Officer", "Bounty Hunter: Officer Hunt")
+							return
+						elseif qid == "pirate_hunter_missions_1" then
+							local idAttr = QuestItems.ID_ATTRIBUTE or "QuestItemId"
+							local bestInst, bestId, bestPos, bestDist
+							for _, inst in ipairs(CollectionService:GetTagged("QuestItem")) do
+								local itemId = inst:GetAttribute(idAttr)
+								if type(itemId) == "string" and string.find(itemId, "MapPiece", 1, true) and not questState.foundItems[itemId] then
+									local pos = inst:IsA("Model") and inst:GetPivot().Position or (inst:IsA("BasePart") and inst.Position or nil)
+									if pos then
+										local d = flatDist(pos, root.Position)
+										if not bestDist or d < bestDist then
+											bestInst, bestId, bestPos, bestDist = inst, itemId, pos, d
+										end
+									end
+								end
+							end
+							if bestInst and bestId and bestPos then
+								if bestDist > 12 then
+									questState.walking = true
+									Walker.step(bestPos, 10, S.questMoveType)
+									S.questStatus = string.format("Torn Map: moving to %s (%.0f studs)", bestId, bestDist)
+								else
+									if questState.walking then
+										Walker.stop()
+										questState.walking = false
+									end
+									S.questStatus = "Torn Map: collecting " .. bestId .. "..."
+									local okF, resF = pcall(function()
+										return Network.FindQuestItem:InvokeServer(bestId)
+									end)
+									if okF and resF ~= false then
+										questState.foundItems[bestId] = true
+									end
+									task.wait(0.8)
+								end
+							else
+								S.questStatus = "Torn Map: no map piece found nearby"
+							end
 							return
 						elseif qid == "pirate_hunter_missions_2" then
 							S.questStatus = "Launching mission: The Dig..."

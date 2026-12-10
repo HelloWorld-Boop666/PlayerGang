@@ -1150,9 +1150,39 @@ task.spawn(function()
 						elseif qid == "alien_soldier_missions_3" then
 							table.insert(manualNotes, "Defender: Corner the General (mission run)")
 						elseif qid == "alien_soldier_missions_4" then
-							table.insert(manualNotes, "Defender: Defeat the Boss")
+							if questState.walking then
+								Walker.stop()
+								questState.walking = false
+							end
+							local repaired = ctx.repaired or {}
+							if not repaired.alien_boss_portal then
+								S.questStatus = "Boss: Warping to gate & repairing portal..."
+								pcall(HubWarpService.Warp, "gate:alien")
+								task.wait(2)
+								pcall(function()
+									Network.RepairObject:InvokeServer("alien_boss_portal")
+								end)
+								task.wait(1.2)
+								return
+							end
+							S.questStatus = "Boss: Warping to gate & challenging Boss..."
+							if not Fusion.peek(HubWarpService.Busy) then
+								pcall(HubWarpService.Warp, "gate:alien")
+								local wEnd = os.clock() + 8
+								while not stopped and S.autoQuest and Fusion.peek(HubWarpService.Busy) and os.clock() < wEnd do
+									task.wait(0.25)
+								end
+							end
+							if S.autoQuest and not stopped then
+								local okB, resB = pcall(function()
+									return Network.ChallengeBoss:InvokeServer("alien")
+								end)
+								S.questStatus = okB and ("Boss: Challenge sent (" .. tostring(resB) .. ")") or ("Boss: " .. tostring(resB))
+								task.wait(5)
+							end
+							return
 						elseif qid == "alien_researcher_quests_3" then
-							table.insert(manualNotes, "Researcher: First Evolution (City)")
+							-- Evolution skipped by user preference
 						else
 							table.insert(manualNotes, qid .. " (manual)")
 						end

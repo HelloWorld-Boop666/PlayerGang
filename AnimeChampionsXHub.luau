@@ -69,6 +69,8 @@ local RepairRules = require(ReplicatedStorage.Shared:WaitForChild("RepairRules")
 local VipPass = require(ReplicatedStorage.Shared:WaitForChild("VipPass"))
 local LiveEvents = require(ReplicatedStorage.Shared:WaitForChild("LiveEvents"))
 local MapGround = require(ReplicatedStorage.Shared:WaitForChild("utils"):WaitForChild("MapGround"))
+local QuestContext = require(Services:WaitForChild("ClientQuestContext"))
+local QuestLogic = require(ReplicatedStorage.Shared:WaitForChild("QuestLogic"))
 restoreIdentity()
 
 local Players = game:GetService("Players")
@@ -92,6 +94,10 @@ local S = {
 	radiusPriority = "Nearest", -- Weakest | Strongest | Nearest | Farthest
 	radiusStatus = "Off",
 	radiusKills = 0,
+
+	autoQuest = false,
+	questMoveType = "Walk", -- Walk | Tween Teleport
+	questStatus = "Off",
 
 	autoStar = false,
 	starBanner = "alien",
@@ -124,8 +130,8 @@ end
 
 task.spawn(function()
 	while not stopped do
-		-- during Auto Farm or Farm Radius the ults are always on, but only while a fight is running
-		local farmFight = (S.autoFarm or S.farmRadius) and LocalPlayer:GetAttribute("OverworldCombatState") == "in"
+		-- during Auto Farm, Farm Radius, or Auto Quest the ults are always on while a fight is running
+		local farmFight = (S.autoFarm or S.farmRadius or S.autoQuest) and LocalPlayer:GetAttribute("OverworldCombatState") == "in"
 		if S.autoUlt or farmFight then
 			local roster = equippedUids()
 			local readyCount = 0
@@ -450,6 +456,7 @@ local Walker = {
 	lastDash = 0,
 	lastClimbJump = 0,
 	noBoostWithin = 0, -- no dash when closer than this to the goal (set by the farm)
+	moveType = nil, -- optional override ("Walk" | "Tween Teleport"); nil uses S.moveType
 }
 
 local function computePath(from, goal)
@@ -520,9 +527,10 @@ function Walker.stop()
 end
 
 -- called by the farm every tick with the current goal; the Heartbeat loop does the walking
-function Walker.step(goal, noBoostWithin)
+function Walker.step(goal, noBoostWithin, moveType)
 	Walker.goal = goal
 	Walker.noBoostWithin = noBoostWithin or 0
+	Walker.moveType = moveType
 	if not Walker.active then
 		Walker.active = true
 		Walker.waypoints, Walker.pathGoal, Walker.stuckSince, Walker.stuckOrigin, Walker.lastPos = nil, nil, nil, nil, nil
@@ -546,6 +554,8 @@ table.insert(connections, RunService.Heartbeat:Connect(function(dt)
 		computePath(pos, goal)
 	end
 
+	local activeMoveType = Walker.moveType or S.moveType
+
 	-- current point to walk to
 	local target = goal
 	local wps = Walker.waypoints
@@ -557,7 +567,7 @@ table.insert(connections, RunService.Heartbeat:Connect(function(dt)
 			local nextWp = wps[Walker.index + 1]
 			local passed = nextWp and flatDist(nextWp.Position, pos) < flatDist(nextWp.Position, wp.Position)
 			if d < 6 or passed then
-				if S.moveType == "Walk" and wp.Action == Enum.PathWaypointAction.Jump then
+				if activeMoveType == "Walk" and wp.Action == Enum.PathWaypointAction.Jump then
 					hum.Jump = true
 				end
 				Walker.index += 1
@@ -568,13 +578,13 @@ table.insert(connections, RunService.Heartbeat:Connect(function(dt)
 		end
 		if wp then
 			target = wp.Position
-			if S.moveType == "Walk" and wp.Action == Enum.PathWaypointAction.Jump and flatDist(wp.Position, pos) < 8 then
+			if activeMoveType == "Walk" and wp.Action == Enum.PathWaypointAction.Jump and flatDist(wp.Position, pos) < 8 then
 				hum.Jump = true
 			end
 		end
 	end
 
-	if S.moveType == "Tween Teleport" then
+	if activeMoveType == "Tween Teleport" then
 		local flatVec = Vector3.new(target.X - pos.X, 0, target.Z - pos.Z)
 		local flatMag = flatVec.Magnitude
 		if flatMag > 0.25 then
@@ -932,6 +942,238 @@ task.spawn(function()
 			S.radiusStatus = "Error: " .. tostring(err):sub(1, 80)
 		end
 		task.wait(0.2)
+	end
+end)
+
+---------------------------------------------------------------------------------------------------
+-- Auto Quest (World 1: alien) — follows QuestLogic.worldLinesHere("alien", ctx) in order:
+--   1. alien_scout_missions (2 steps)
+--   2. alien_soldier_missions (4 steps)
+--   3. alien_researcher_quests (3 steps)
+-- Automatically accepts, farms overworld objectives, feeds/repairs, and claims ready quests.
+-- Steps requiring instanced runs/boss/evolution are reported cleanly while continuing other lines.
+---------------------------------------------------------------------------------------------------
+
+local questState = { target = nil, orderedAt = 0, walking = false }
+
+local function world1ProgressText()
+	local ok, ctx = pcall(Fusion.peek, QuestContext)
+	if not ok or type(ctx) ~= "table" then
+		return "Scout ?/2  |  Defender ?/4  |  Researcher ?/3"
+	end
+	local c = ctx.claimedQuestlines or {}
+	return string.format(
+		"Scout %d/2  |  Defender %d/4  |  Researcher %d/3",
+		c.alien_scout_missions or 0,
+		c.alien_soldier_missions or 0,
+		c.alien_researcher_quests or 0
+	)
+end
+
+local function pickQuestPack(rootPos, filterName)
+	local best, bestDist
+	for _, info in ipairs(worldPacks()) do
+		local match = (filterName == nil)
+		if not match then
+			for n in pairs(info.names) do
+				if string.find(string.lower(n), string.lower(filterName), 1, true) then
+					match = true
+					break
+				end
+			end
+		end
+		if match then
+			local d = flatDist(info.centroid, rootPos)
+			if not best or d < bestDist then
+				best, bestDist = info, d
+			end
+		end
+	end
+	return best
+end
+
+local function runQuestCombat(rootPos, filterName, statusPrefix)
+	if questState.target and not packAlive(questState.target) then
+		questState.target = nil
+	end
+	if not questState.target then
+		local info = pickQuestPack(rootPos, filterName)
+		if not info then
+			if questState.walking then
+				Walker.stop()
+				questState.walking = false
+			end
+			S.questStatus = statusPrefix .. ": waiting for mob"
+			return
+		end
+		questState.target = info.pack
+		questState.orderedAt = 0
+	end
+	local centroid = Packs.activeCentroid(questState.target)
+	if not centroid then
+		questState.target = nil
+		return
+	end
+	local dist = flatDist(centroid, rootPos)
+	if isFighting(questState.target) then
+		if dist > CLOSE_RANGE then
+			questState.walking = true
+			Walker.step(centroid, CLOSE_RANGE, S.questMoveType)
+		elseif questState.walking then
+			Walker.stop()
+			questState.walking = false
+		end
+		S.questStatus = string.format("%s: fighting (%.0f studs)", statusPrefix, dist)
+		return
+	end
+	if dist <= ORDER_RANGE then
+		local now = os.clock()
+		if now - questState.orderedAt >= 2.5 then
+			if engage(questState.target) then
+				questState.orderedAt = now
+			end
+		end
+	end
+	if dist > CLOSE_RANGE then
+		questState.walking = true
+		Walker.step(centroid, CLOSE_RANGE, S.questMoveType)
+		S.questStatus = string.format("%s: moving (%.0f studs)", statusPrefix, dist)
+	elseif questState.walking then
+		Walker.stop()
+		questState.walking = false
+	end
+end
+
+task.spawn(function()
+	while not stopped do
+		local ok, err = pcall(function()
+			if not S.autoQuest then
+				if questState.walking then
+					Walker.stop()
+					questState.walking = false
+				end
+				questState.target = nil
+				S.questStatus = "Off"
+				return
+			end
+			if currentWorld() ~= "alien" then
+				if questState.walking then
+					Walker.stop()
+					questState.walking = false
+				end
+				S.questStatus = "Go to World 1 (alien) for World 1 Auto Quest"
+				return
+			end
+			local root, hum = myRoot()
+			if not root or not hum or hum.Health <= 0 then
+				S.questStatus = "Waiting for the character"
+				return
+			end
+			if LocalPlayer:GetAttribute("OverworldCombatState") == "down" then
+				if questState.walking then
+					Walker.stop()
+					questState.walking = false
+				end
+				questState.target = nil
+				S.questStatus = "Team down: waiting for revive"
+				return
+			end
+
+			local ctx = Fusion.peek(QuestContext)
+			local lines = QuestLogic.worldLinesHere("alien", ctx) or {}
+			local claimedMap = ctx.claimedQuestlines or {}
+			local manualNotes = {}
+
+			for _, line in ipairs(lines) do
+				local claimed = claimedMap[line.id] or 0
+				if claimed < #line.quests then
+					local qid = line.quests[claimed + 1]
+					local st = QuestLogic.getQuestState(qid, ctx)
+
+					if st == "ready" then
+						if questState.walking then
+							Walker.stop()
+							questState.walking = false
+						end
+						S.questStatus = "Claiming " .. qid .. "..."
+						pcall(function()
+							Network.ClaimQuest:InvokeServer(qid)
+						end)
+						task.wait(0.8)
+						return
+					elseif st == "available" then
+						if questState.walking then
+							Walker.stop()
+							questState.walking = false
+						end
+						S.questStatus = "Accepting " .. qid .. "..."
+						local okA, resA = pcall(function()
+							return Network.AcceptNpcQuest:InvokeServer(line.defaultGiver, qid)
+						end)
+						if not okA or not resA then
+							pcall(HubWarpService.Warp, "npc:" .. tostring(line.defaultGiver))
+							task.wait(1.5)
+						else
+							task.wait(0.8)
+						end
+						return
+					elseif st == "in_progress" then
+						if qid == "alien_scout_missions_2" then
+							runQuestCombat(root.Position, nil, "Scout: Defeat 5 aliens")
+							return
+						elseif qid == "alien_soldier_missions_1" then
+							runQuestCombat(root.Position, "General", "Defender: Beat the General")
+							return
+						elseif qid == "alien_soldier_missions_2" then
+							local roster = equippedUids()
+							local items = Fusion.peek(DataService.Fusion.Items) or {}
+							if roster[1] and (items.alien_fruit or 0) >= 1 then
+								S.questStatus = "Defender: Feeding champion..."
+								pcall(function()
+									Network.FeedChampion:InvokeServer(roster[1], { alien_fruit = 1 })
+								end)
+								task.wait(1)
+							else
+								S.questStatus = "Defender: Need 1 alien_fruit + equipped champion"
+							end
+							return
+						elseif qid == "alien_researcher_quests_1" then
+							runQuestCombat(root.Position, nil, "Researcher: Gem Hunt")
+							return
+						elseif qid == "alien_researcher_quests_2" then
+							S.questStatus = "Researcher: Repairing evolve_machine..."
+							pcall(function()
+								Network.RepairObject:InvokeServer("evolve_machine")
+							end)
+							task.wait(1.2)
+							return
+						elseif qid == "alien_soldier_missions_3" then
+							table.insert(manualNotes, "Defender: Corner the General (mission run)")
+						elseif qid == "alien_soldier_missions_4" then
+							table.insert(manualNotes, "Defender: Defeat the Boss")
+						elseif qid == "alien_researcher_quests_3" then
+							table.insert(manualNotes, "Researcher: First Evolution (City)")
+						else
+							table.insert(manualNotes, qid .. " (manual)")
+						end
+					end
+				end
+			end
+
+			if questState.walking then
+				Walker.stop()
+				questState.walking = false
+			end
+			if #manualNotes > 0 then
+				S.questStatus = "Overworld done! Remaining: " .. table.concat(manualNotes, " | ")
+			else
+				S.questStatus = "World 1 quests complete!"
+			end
+		end)
+		if not ok then
+			S.questStatus = "Error: " .. tostring(err):sub(1, 80)
+		end
+		task.wait(0.25)
 	end
 end)
 
@@ -1662,6 +1904,7 @@ end, function(v)
 	S.autoFarm = v
 	if v then
 		S.farmRadius = false
+		S.autoQuest = false
 	end
 end)
 
@@ -1755,6 +1998,7 @@ end, function(v)
 	S.farmRadius = v
 	if v then
 		S.autoFarm = false
+		S.autoQuest = false
 		pcall(Walker.stop)
 	end
 end)
@@ -1784,6 +2028,42 @@ end, function()
 end, nil, true)
 info(farmPage, function()
 	return string.format("RADIUS :: %s  |  kills %d", S.radiusStatus, S.radiusKills)
+end)
+
+section(farmPage, "Auto Quest")
+toggle(farmPage, "Auto Quest (World 1 — in order)", function()
+	return S.autoQuest
+end, function(v)
+	S.autoQuest = v
+	if v then
+		S.autoFarm = false
+		S.farmRadius = false
+		pcall(Walker.stop)
+	end
+end)
+dropList(farmPage, function()
+	return 'Quest Move Type: <font color="#FF2A3D">' .. S.questMoveType .. "</font>"
+end, function()
+	local items = {}
+	for _, t in ipairs({ "Walk", "Tween Teleport" }) do
+		table.insert(items, {
+			text = t,
+			right = t == "Tween Teleport" and "~72 studs/s, ground" or "Path + Dash",
+			isOn = function()
+				return S.questMoveType == t
+			end,
+			onClick = function()
+				S.questMoveType = t
+			end,
+		})
+	end
+	return items
+end, nil, true)
+info(farmPage, function()
+	return string.format("QUEST :: %s", S.questStatus)
+end)
+info(farmPage, function()
+	return world1ProgressText()
 end)
 
 -- Auto Star
@@ -1900,7 +2180,7 @@ task.spawn(function()
 		local ls = LocalPlayer:FindFirstChild("leaderstats")
 		local gold = ls and ls:FindFirstChild("Gold")
 		local gems = ls and ls:FindFirstChild("Gems")
-		badge.Text = S.autoFarm and "● SYS: FARM" or (S.farmRadius and "● SYS: RADIUS" or (S.autoStar and "● SYS: STAR" or (S.autoUlt and "● SYS: ULT" or "● SYS: IDLE")))
+		badge.Text = S.autoFarm and "● SYS: FARM" or (S.farmRadius and "● SYS: RADIUS" or (S.autoQuest and "● SYS: QUEST" or (S.autoStar and "● SYS: STAR" or (S.autoUlt and "● SYS: ULT" or "● SYS: IDLE"))))
 		statusBar.Text = string.format(
 			'<font color="#FF2A3D">▸</font> Gold %s  |  Gems %s  |  %s',
 			gold and tostring(gold.Value) or "?",
@@ -1922,6 +2202,7 @@ function api.Destroy()
 	S.autoUlt = false
 	S.autoFarm = false
 	S.farmRadius = false
+	S.autoQuest = false
 	S.autoStar = false
 	pcall(Walker.stop)
 	stopped = true

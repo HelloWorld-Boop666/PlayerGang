@@ -74,6 +74,8 @@ local QuestLogic = require(ReplicatedStorage.Shared:WaitForChild("QuestLogic"))
 local ChestClaimants = require(ReplicatedStorage.Shared:WaitForChild("ChestClaimants"))
 local CharacterDefs = require(ReplicatedStorage.Shared:WaitForChild("CharacterDefs"))
 local QuestItems = require(ReplicatedStorage.Shared:WaitForChild("QuestItems"))
+local TraitDefs = require(ReplicatedStorage.Shared:WaitForChild("TraitDefs"))
+local RarityConfig = require(ReplicatedStorage.Config:WaitForChild("RarityConfig"))
 local RaidMode
 pcall(function()
 	RaidMode = require(ReplicatedStorage.Config:WaitForChild("RaidMode"))
@@ -134,6 +136,14 @@ local S = {
 	starDismantleRarities = { Rare = true, Epic = true },
 	starDismantled = 0,
 	starDismantleStatus = "Off",
+
+	autoTrait = false,
+	traitChampionUid = nil,
+	traitSlot = TraitDefs.DEFAULT_SLOT,
+	targetTraits = {}, -- [traitId] = true
+	traitRolls = 0,
+	traitStatus = "Off",
+	lastRolledTrait = "-",
 }
 
 -- the game's own order range (CombatConfig.ATTACK_ORDER.MAX_DISTANCE = 120, flat XZ distance
@@ -364,6 +374,86 @@ task.spawn(function()
 		else
 			S.starStatus = "Pull failed: " .. tostring(res)
 			waitStarSlice(math.max(4, S.starDelay))
+		end
+	end
+end)
+
+---------------------------------------------------------------------------------------------------
+-- Auto Trait: rolls Network.RerollChampionTrait:InvokeServer(uid, slot) sequentially at the
+-- fastest safe rate (0.15 s after each server response, zero overlapping calls). Stops instantly
+-- when any selected target trait is rolled, or when tokens run out.
+---------------------------------------------------------------------------------------------------
+
+task.spawn(function()
+	while not stopped do
+		if not S.autoTrait then
+			if S.traitStatus == "Off" or S.traitStatus:sub(1, 7) == "Rolling" then
+				S.traitStatus = "Off"
+			end
+			task.wait(0.25)
+			continue
+		end
+
+		local uid = S.traitChampionUid
+		if not uid then
+			S.traitStatus = "Select a champion first"
+			S.autoTrait = false
+			continue
+		end
+		if next(S.targetTraits) == nil then
+			S.traitStatus = "Select at least 1 target trait"
+			S.autoTrait = false
+			continue
+		end
+
+		local champs = Fusion.peek(DataService.Fusion.Champions) or {}
+		local champ = champs[uid]
+		if not champ then
+			S.traitStatus = "Champion not found in inventory"
+			S.autoTrait = false
+			continue
+		end
+
+		local slot = S.traitSlot or TraitDefs.DEFAULT_SLOT
+		local currentTid = type(champ.traits) == "table" and champ.traits[slot] or nil
+		if currentTid and S.targetTraits[currentTid] then
+			local def = TraitDefs.tryGet and TraitDefs.tryGet(currentTid)
+			local tName = def and (def.displayName .. " (" .. tostring(def.rarity) .. ")") or tostring(currentTid)
+			S.lastRolledTrait = tName
+			S.traitStatus = "Already has target: " .. tName
+			S.autoTrait = false
+			continue
+		end
+
+		local items = Fusion.peek(DataService.Fusion.Items) or {}
+		local currency = TraitDefs.REROLL_CURRENCY or "trait_tokens"
+		local cost = TraitDefs.REROLL_COST or 1
+		if (items[currency] or 0) < cost then
+			S.traitStatus = "Out of " .. tostring(currency)
+			S.autoTrait = false
+			continue
+		end
+
+		S.traitStatus = "Rolling..."
+		local ok, res = pcall(function()
+			return Network.RerollChampionTrait:InvokeServer(uid, slot)
+		end)
+		if ok and type(res) == "table" and res.success and res.traitId then
+			S.traitRolls += 1
+			local def = TraitDefs.tryGet and TraitDefs.tryGet(res.traitId)
+			local tName = def and (def.displayName .. " (" .. tostring(def.rarity) .. ")") or tostring(res.traitId)
+			S.lastRolledTrait = tName
+			if S.targetTraits[res.traitId] then
+				S.traitStatus = "Hit target: " .. tName
+				S.autoTrait = false
+				continue
+			end
+			S.traitStatus = "Rolling... last: " .. tName
+			task.wait(0.15)
+		else
+			local reason = type(res) == "table" and res.reason or tostring(res)
+			S.traitStatus = "Stopped: " .. tostring(reason)
+			S.autoTrait = false
 		end
 	end
 end)
@@ -1271,8 +1361,35 @@ end)
 -- Steps requiring instanced runs/boss/evolution are reported cleanly while continuing other lines.
 ---------------------------------------------------------------------------------------------------
 
-local questState = { target = nil, orderedAt = 0, walking = false, acceptBlocked = {}, clearedAt = 0, foundItems = {}, suppressUlt = false }
+local questState = { target = nil, orderedAt = 0, walking = false, acceptBlocked = {}, clearedAt = 0, foundItems = {}, suppressUlt = false, lastPinned = nil }
 local questVisuals = {} -- [Instance] = { hl = Highlight, bb = BillboardGui, lbl = TextLabel }
+local runQuestCombat
+
+local function pinOnlyQuest(qid)
+	if not qid or not Network.PinQuest or not Network.UnpinQuest then
+		return
+	end
+	local pinned = Fusion.peek(DataService.Fusion.PinnedQuests) or {}
+	if questState.lastPinned == qid and #pinned == 1 and pinned[1] == qid then
+		return
+	end
+	local alreadyPinned = false
+	for _, id in ipairs(pinned) do
+		if id == qid then
+			alreadyPinned = true
+		else
+			pcall(function()
+				Network.UnpinQuest:FireServer(id)
+			end)
+		end
+	end
+	if not alreadyPinned then
+		pcall(function()
+			Network.PinQuest:FireServer(qid, nil)
+		end)
+	end
+	questState.lastPinned = qid
+end
 
 local function ensureElementEquipped(elementName)
 	local champs = Fusion.peek(DataService.Fusion.Champions) or {}
@@ -1490,7 +1607,7 @@ local function pickQuestPack(rootPos, filterName)
 	return best
 end
 
-local function runQuestCombat(rootPos, filterName, statusPrefix)
+runQuestCombat = function(rootPos, filterName, statusPrefix)
 	if questState.target and not packAlive(questState.target) then
 		questState.target = nil
 	end
@@ -1705,14 +1822,21 @@ task.spawn(function()
 						end
 						return
 					elseif isAccepted or st == "in_progress" then
+						-- Helper: pin only this quest once we actually work on it
+						local function focusPin()
+							pcall(pinOnlyQuest, qid)
+						end
 						-- World 1 (alien)
 						if qid == "alien_scout_missions_2" then
+							focusPin()
 							runQuestCombat(root.Position, nil, "Scout: Defeat 5 aliens")
 							return
 						elseif qid == "alien_soldier_missions_1" then
+							focusPin()
 							runQuestCombat(root.Position, "General", "Defender: Beat the General")
 							return
 						elseif qid == "alien_soldier_missions_2" then
+							focusPin()
 							local roster = equippedUids()
 							local items = Fusion.peek(DataService.Fusion.Items) or {}
 							if roster[1] and (items.alien_fruit or 0) >= 1 then
@@ -1726,9 +1850,11 @@ task.spawn(function()
 							end
 							return
 						elseif qid == "alien_researcher_quests_1" then
+							focusPin()
 							runQuestCombat(root.Position, nil, "Researcher: Gem Hunt")
 							return
 						elseif qid == "alien_researcher_quests_2" then
+							focusPin()
 							S.questStatus = "Researcher: Repairing evolve_machine..."
 							pcall(function()
 								Network.RepairObject:InvokeServer("evolve_machine")
@@ -1736,17 +1862,11 @@ task.spawn(function()
 							task.wait(1.2)
 							return
 						elseif qid == "alien_soldier_missions_3" then
-							S.questStatus = "Launching mission: Corner the General..."
-							pcall(function()
-								Network.Lobby_SetChosenMission:FireServer("alien_corner")
-							end)
-							task.wait(0.6)
-							pcall(function()
-								Network.Lobby_SetReady:FireServer(true, 1)
-							end)
-							task.wait(4)
+							focusPin()
+							launchQuestMission("alien_corner", "Corner the General")
 							return
 						elseif qid == "alien_soldier_missions_4" or qid == "pirate_captain_missions_4" then
+							focusPin()
 							local bw = (qid == "alien_soldier_missions_4") and "alien" or "pirate"
 							local portalId = bw .. "_boss_portal"
 							if questState.walking then
@@ -1785,113 +1905,118 @@ task.spawn(function()
 							-- Evolution skipped by user preference
 						-- World 2 (pirate)
 						elseif qid == "pirate_captain_missions_1" then
+							focusPin()
 							runQuestCombat(root.Position, nil, "Captain: Marine Patrols")
 							return
 						elseif qid == "pirate_captain_missions_2" then
-							S.questStatus = "Launching mission: The Stockade Keys..."
-							pcall(function()
-								Network.Lobby_SetChosenMission:FireServer("pirate_lieutenant")
-							end)
-							task.wait(0.6)
-							pcall(function()
-								Network.Lobby_SetReady:FireServer(true, 1)
-							end)
-							task.wait(4)
+							focusPin()
+							launchQuestMission("pirate_lieutenant", "The Stockade Keys")
 							return
 						elseif qid == "pirate_captain_missions_3" then
-							S.questStatus = "Launching mission: Jailbreak..."
-							pcall(function()
-								Network.Lobby_SetChosenMission:FireServer("pirate_jailbreak")
-							end)
-							task.wait(0.6)
-							pcall(function()
-								Network.Lobby_SetReady:FireServer(true, 1)
-							end)
-							task.wait(4)
+							focusPin()
+							launchQuestMission("pirate_jailbreak", "Jailbreak")
 							return
 						elseif qid == "bounty_hunter_quests_1" then
+							focusPin()
 							runQuestCombat(root.Position, "Post", "Bounty Hunter: Strung Up")
 							return
 						elseif qid == "bounty_hunter_quests_2" then
+							focusPin()
 							runQuestCombat(root.Position, "Officer", "Bounty Hunter: Officer Hunt")
 							return
 						elseif qid == "pirate_hunter_missions_1" then
+							focusPin()
 							collectQuestItem(root.Position, "MapPiece", "Torn Map", qid)
 							return
 						elseif qid == "pirate_hunter_missions_2" then
+							focusPin()
 							launchQuestMission("pirate_cove", "The Dig")
 							return
 						-- World 3 (ninja)
 						elseif qid == "ninja_lightning_missions_1" then
+							focusPin()
 							collectQuestItem(root.Position, "SnakeSeal", "Lightning: Battle Plans", qid)
 							return
 						elseif qid == "ninja_lightning_missions_2" then
-							if not ensureElementEquipped("Nature") then
-								S.questStatus = "Lightning: Need a Nature champion in inventory"
-							else
+							if ensureElementEquipped("Nature") then
+								focusPin()
 								S.questStatus = "Lightning: Nature champion equipped"
+								return
 							end
-							return
+							table.insert(manualNotes, "Lightning: Need Nature champion")
 						elseif qid == "ninja_lightning_missions_3" then
+							focusPin()
 							ensureElementEquipped("Nature")
 							runQuestCombat(root.Position, "Lightning", "Lightning: Grounded")
 							return
 						elseif qid == "ninja_lightning_missions_4" then
+							focusPin()
 							launchQuestMission("ninja_lightning_clan", "Thunder Road")
 							return
 						elseif qid == "ninja_sand_missions_1" then
+							focusPin()
 							runQuestCombat(root.Position, "Sand", "Sand: Clear the Dunes")
 							return
 						elseif qid == "ninja_sand_missions_2" then
+							focusPin()
 							runQuestCombat(root.Position, nil, "Sand: Big Techniques (Ults)")
 							return
 						elseif qid == "ninja_sand_missions_3" then
-							if not ensureElementEquipped("Fire") then
-								S.questStatus = "Sand: Need a Fire champion in inventory"
-							else
+							if ensureElementEquipped("Fire") then
+								focusPin()
 								S.questStatus = "Sand: Fire champion equipped"
+								return
 							end
-							return
+							table.insert(manualNotes, "Sand: Need Fire champion")
 						elseif qid == "ninja_sand_missions_4" then
+							focusPin()
 							launchQuestMission("ninja_sand_clan", "Into the Dunes")
 							return
 						elseif qid == "ninja_water_missions_1" then
-							runQuestCombat(root.Position, "Kunoichi", "Water: Their Healers")
+							focusPin()
+							runQuestCombat(root.Position, "Water Kunoichi", "Water: Their Healers")
 							return
 						elseif qid == "ninja_water_missions_2" then
+							focusPin()
 							runQuestCombat(root.Position, "Water", "Water: Stolen Medicine")
 							return
 						elseif qid == "ninja_water_missions_3" then
-							if not ensureElementEquipped("Spark") then
-								S.questStatus = "Water: Need a Spark champion in inventory"
-							else
+							if ensureElementEquipped("Spark") then
+								focusPin()
 								S.questStatus = "Water: Spark champion equipped"
+								return
 							end
-							return
+							table.insert(manualNotes, "Water: Need Spark champion")
 						elseif qid == "ninja_water_missions_4" then
+							focusPin()
 							launchQuestMission("ninja_water_clan", "The Water Hideout")
 							return
 						elseif qid == "ninja_fire_missions_1" then
+							focusPin()
 							runQuestCombat(root.Position, "Fire", "Fire: Fire Drill")
 							return
 						elseif qid == "ninja_fire_missions_2" then
+							focusPin()
 							questState.suppressUlt = true
 							runQuestCombat(root.Position, "Fire", "Fire: Back to Basics (no ult)")
 							return
 						elseif qid == "ninja_fire_missions_3" then
-							if not ensureElementEquipped("Water") then
-								S.questStatus = "Fire: Need a Water champion in inventory"
-							else
+							if ensureElementEquipped("Water") then
+								focusPin()
 								S.questStatus = "Fire: Water champion equipped"
+								return
 							end
-							return
+							table.insert(manualNotes, "Fire: Need Water champion")
 						elseif qid == "ninja_fire_missions_4" then
+							focusPin()
 							launchQuestMission("ninja_fire_clan", "Put Out the Fires")
 							return
 						elseif qid == "crazy_lady_missions_1" then
+							focusPin()
 							launchQuestMission("ninja_spire", "The Sealed Spire")
 							return
 						elseif qid == "crazy_lady_missions_2" then
+							focusPin()
 							S.questStatus = "Crazy Lady: Claiming Her Cut..."
 							pcall(function()
 								Network.ClaimQuest:InvokeServer(qid)
@@ -1899,9 +2024,11 @@ task.spawn(function()
 							task.wait(1)
 							return
 						elseif qid == "pirate_hunter_digs_missions_1" then
+							focusPin()
 							runQuestCombat(root.Position, "Lightning Jonin", "Deeper Digs: Lightning Trail")
 							return
 						elseif qid == "pirate_hunter_digs_missions_2" then
+							focusPin()
 							launchQuestMission("pirate_deeper_dig", "Deeper Dig")
 							return
 						else
@@ -3393,8 +3520,149 @@ info(starPage, function()
 	return string.format("DISMANTLE :: %s  |  total %d", S.starDismantleStatus, S.starDismantled)
 end)
 
+-- Auto Trait (below Auto Star)
+local traitPage = newPage("Auto Trait", 3)
+section(traitPage, "Auto Trait")
+toggle(traitPage, "Auto Trait", function()
+	return S.autoTrait
+end, function(v)
+	S.autoTrait = v
+	if not v then
+		S.traitStatus = "Off"
+	end
+end)
+
+local function traitChampLabel(uid)
+	if not uid then
+		return "None"
+	end
+	local champs = Fusion.peek(DataService.Fusion.Champions) or {}
+	local c = champs[uid]
+	if not c then
+		return tostring(uid)
+	end
+	local def = CharacterDefs.get and CharacterDefs.get(c.id)
+	local name = def and def.displayName or tostring(c.id)
+	return string.format("%s Lv.%d", name, c.level or 1)
+end
+
+dropList(traitPage, function()
+	return 'Champion: <font color="#FF2A3D">' .. traitChampLabel(S.traitChampionUid) .. "</font>"
+end, function()
+	local champs = Fusion.peek(DataService.Fusion.Champions) or {}
+	local eqMap = {}
+	for i, u in ipairs(equippedUids()) do
+		eqMap[u] = i
+	end
+	local list = {}
+	for uid, c in pairs(champs) do
+		if type(c) == "table" then
+			local def = CharacterDefs.get and CharacterDefs.get(c.id)
+			local name = def and def.displayName or tostring(c.id)
+			local tid = type(c.traits) == "table" and c.traits[S.traitSlot or TraitDefs.DEFAULT_SLOT] or nil
+			local tDef = tid and TraitDefs.tryGet and TraitDefs.tryGet(tid)
+			table.insert(list, {
+				uid = uid,
+				eq = eqMap[uid] or 999,
+				lvl = c.level or 1,
+				name = name,
+				shiny = c.shiny == true,
+				traitName = tDef and tDef.displayName or (tid or "-"),
+			})
+		end
+	end
+	table.sort(list, function(a, b)
+		if a.eq ~= b.eq then
+			return a.eq < b.eq
+		end
+		if a.lvl ~= b.lvl then
+			return a.lvl > b.lvl
+		end
+		return a.name < b.name
+	end)
+	local items = {}
+	for _, e in ipairs(list) do
+		local prefix = e.eq < 999 and "[EQ] " or ""
+		local shinyTag = e.shiny and " ★" or ""
+		table.insert(items, {
+			text = string.format("%s%s%s Lv.%d", prefix, e.name, shinyTag, e.lvl),
+			right = e.traitName,
+			isOn = function()
+				return S.traitChampionUid == e.uid
+			end,
+			onClick = function()
+				S.traitChampionUid = e.uid
+			end,
+		})
+	end
+	return items
+end, function()
+	local champs = Fusion.peek(DataService.Fusion.Champions) or {}
+	local n = 0
+	for _ in pairs(champs) do
+		n += 1
+	end
+	return tostring(n) .. ":" .. tostring(S.traitRolls)
+end, true)
+
+local allTraitList = {}
+do
+	for _, tid in ipairs(TraitDefs.ids()) do
+		local d = TraitDefs.tryGet and TraitDefs.tryGet(tid)
+		if d and not d.retired then
+			table.insert(allTraitList, {
+				id = tid,
+				name = d.displayName or tid,
+				rarity = d.rarity or "Common",
+				rank = (RarityConfig.getRank and RarityConfig.getRank(d.rarity)) or 0,
+			})
+		end
+	end
+	table.sort(allTraitList, function(a, b)
+		if a.rank ~= b.rank then
+			return a.rank > b.rank
+		end
+		return a.name < b.name
+	end)
+end
+
+dropList(traitPage, function()
+	local picked = {}
+	for _, t in ipairs(allTraitList) do
+		if S.targetTraits[t.id] then
+			table.insert(picked, t.name)
+		end
+	end
+	local txt = #picked == 0 and "None selected" or (#picked <= 3 and table.concat(picked, ", ") or string.format("%d selected", #picked))
+	return 'Target Traits: <font color="#FF2A3D">' .. txt .. "</font>"
+end, function()
+	local items = {}
+	for _, t in ipairs(allTraitList) do
+		table.insert(items, {
+			text = t.name,
+			right = t.rarity,
+			isOn = function()
+				return S.targetTraits[t.id] == true
+			end,
+			onClick = function()
+				S.targetTraits[t.id] = not S.targetTraits[t.id] or nil
+			end,
+		})
+	end
+	return items
+end, nil, false)
+
+info(traitPage, function()
+	return string.format("TRAIT :: %s", S.traitStatus)
+end)
+info(traitPage, function()
+	local items = Fusion.peek(DataService.Fusion.Items) or {}
+	local cur = TraitDefs.REROLL_CURRENCY or "trait_tokens"
+	return string.format("rolls %d  |  last: %s  |  tokens: %d", S.traitRolls, tostring(S.lastRolledTrait), items[cur] or 0)
+end)
+
 -- Misc
-local miscPage = newPage("Misc", 3)
+local miscPage = newPage("Misc", 4)
 section(miscPage, "Auto Ult")
 toggle(miscPage, "Auto Ult (equipped champions' abilities)", function()
 	return S.autoUlt
@@ -3406,7 +3674,7 @@ info(miscPage, function()
 end)
 
 -- Config
-local configPage = newPage("Config", 4)
+local configPage = newPage("Config", 5)
 section(configPage, "Interface")
 keybind(configPage, "Hide / show HUD key", function()
 	return Settings.hideKey
@@ -3442,7 +3710,7 @@ task.spawn(function()
 		local ls = LocalPlayer:FindFirstChild("leaderstats")
 		local gold = ls and ls:FindFirstChild("Gold")
 		local gems = ls and ls:FindFirstChild("Gems")
-		badge.Text = S.autoFarm and "● SYS: FARM" or (S.farmRadius and "● SYS: RADIUS" or (S.bossFarm and "● SYS: BOSS" or (S.autoQuest and "● SYS: QUEST" or (S.autoStar and "● SYS: STAR" or (S.autoUlt and "● SYS: ULT" or "● SYS: IDLE")))))
+		badge.Text = S.autoFarm and "● SYS: FARM" or (S.farmRadius and "● SYS: RADIUS" or (S.bossFarm and "● SYS: BOSS" or (S.autoQuest and "● SYS: QUEST" or (S.autoStar and "● SYS: STAR" or (S.autoTrait and "● SYS: TRAIT" or (S.autoUlt and "● SYS: ULT" or "● SYS: IDLE"))))))
 		statusBar.Text = string.format(
 			'<font color="#FF2A3D">▸</font> Gold %s  |  Gems %s  |  %s',
 			gold and tostring(gold.Value) or "?",
@@ -3468,6 +3736,7 @@ function api.Destroy()
 	S.autoQuest = false
 	S.oneShotRun = false
 	S.autoStar = false
+	S.autoTrait = false
 	pcall(Walker.stop)
 	pcall(clearQuestVisuals)
 	stopped = true

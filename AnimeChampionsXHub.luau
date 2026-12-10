@@ -512,6 +512,9 @@ local Walker = {
 	lastPos = nil,
 	stuckOrigin = nil,
 	stuckSince = nil,
+	unstuckUntil = 0,
+	unstuckTarget = nil,
+	unstuckSide = 1,
 	lastDash = 0,
 	lastClimbJump = 0,
 	noBoostWithin = 0, -- no dash when closer than this to the goal (set by the farm)
@@ -524,7 +527,7 @@ local function computePath(from, goal)
 	end
 	Walker.computing = true
 	task.spawn(function()
-		local path = PathfindingService:CreatePath({ AgentRadius = 2.5, AgentHeight = 5, AgentCanJump = true, WaypointSpacing = 10 })
+		local path = PathfindingService:CreatePath({ AgentRadius = 3.5, AgentHeight = 5, AgentCanJump = true, WaypointSpacing = 10 })
 		local ok = pcall(function()
 			path:ComputeAsync(from, goal)
 		end)
@@ -662,6 +665,13 @@ table.insert(connections, RunService.Heartbeat:Connect(function(dt)
 		return
 	end
 
+	-- if currently sidestepping an obstacle (pole/corner), walk to the sidestep point first
+	if now < Walker.unstuckUntil and Walker.unstuckTarget then
+		hum:MoveTo(Walker.unstuckTarget)
+		Walker.lastPos = pos
+		return
+	end
+
 	hum:MoveTo(target)
 
 	-- climb jump: if the target/waypoint is higher (hill/mountain), jump periodically to climb
@@ -692,12 +702,18 @@ table.insert(connections, RunService.Heartbeat:Connect(function(dt)
 		end
 	end
 
-	-- stuck: moved less than 2 studs from anchor in 1.2 s -> jump (+ double jump) and re-path
+	-- stuck: moved less than 2 studs from anchor in 1.2 s -> sidestep left/right + jump and re-path
 	if not Walker.stuckOrigin then
 		Walker.stuckOrigin, Walker.stuckSince = pos, now
 	elseif (pos - Walker.stuckOrigin).Magnitude >= 2 then
 		Walker.stuckOrigin, Walker.stuckSince = pos, now
 	elseif now - Walker.stuckSince > 1.2 then
+		local fwd = Vector3.new(target.X - pos.X, 0, target.Z - pos.Z)
+		fwd = fwd.Magnitude > 0.1 and fwd.Unit or Vector3.new(1, 0, 0)
+		local side = Vector3.new(-fwd.Z, 0, fwd.X) * Walker.unstuckSide
+		Walker.unstuckSide = -Walker.unstuckSide
+		Walker.unstuckTarget = pos + side * 10 - fwd * 3
+		Walker.unstuckUntil = now + 0.55
 		hum.Jump = true
 		task.delay(0.2, function()
 			if Walker.active and hum and hum.Parent and hum.Health > 0 then

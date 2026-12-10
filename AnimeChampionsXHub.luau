@@ -76,6 +76,7 @@ local CharacterDefs = require(ReplicatedStorage.Shared:WaitForChild("CharacterDe
 local QuestItems = require(ReplicatedStorage.Shared:WaitForChild("QuestItems"))
 local TraitDefs = require(ReplicatedStorage.Shared:WaitForChild("TraitDefs"))
 local RarityConfig = require(ReplicatedStorage.Config:WaitForChild("RarityConfig"))
+local ChampionRules = require(ReplicatedStorage.Shared:WaitForChild("ChampionRules"))
 local DropVisuals
 pcall(function()
 	DropVisuals = require(ReplicatedStorage.Client:WaitForChild("drops"):WaitForChild("DropVisuals"))
@@ -152,6 +153,10 @@ local S = {
 
 	magnetDrops = false,
 	magnetRadius = 120,
+
+	ascendRunning = false,
+	ascendCount = 0,
+	ascendStatus = "Idle",
 }
 
 -- the game's own order range (CombatConfig.ATTACK_ORDER.MAX_DISTANCE = 120, flat XZ distance
@@ -3743,6 +3748,208 @@ info(traitPage, function()
 	local cur = TraitDefs.REROLL_CURRENCY or "trait_tokens"
 	return string.format("rolls %d  |  last: %s  |  tokens: %d", S.traitRolls, tostring(S.lastRolledTrait), items[cur] or 0)
 end)
+
+local runAscensionAll
+section(traitPage, "Auto Ascension")
+toggle(traitPage, "Ascension All (warp & ascend all eligible)", function()
+	return S.ascendRunning
+end, function(v)
+	if v then
+		runAscensionAll()
+	else
+		S.ascendRunning = false
+		S.ascendStatus = "Stopped"
+	end
+end)
+info(traitPage, function()
+	return string.format("ASCEND :: %s  |  total %d", S.ascendStatus, S.ascendCount)
+end)
+
+-- Top-center visual banner notification (used by Auto Ascension when nothing is left to ascend)
+local showTopBanner
+do
+	local activeBanner
+	showTopBanner = function(titleText, subText)
+		pcall(function()
+			if activeBanner then
+				activeBanner:Destroy()
+				activeBanner = nil
+			end
+			local banner = Instance.new("Frame")
+			banner.Name = "ACX_TopBanner"
+			banner.AnchorPoint = Vector2.new(0.5, 0)
+			banner.Size = UDim2.fromOffset(390, 62)
+			banner.Position = UDim2.new(0.5, 0, 0, 26)
+			banner.BackgroundColor3 = Color3.fromRGB(12, 12, 14)
+			banner.BorderSizePixel = 0
+			banner.ZIndex = 50
+			banner.Parent = gui
+			activeBanner = banner
+
+			Instance.new("UICorner", banner).CornerRadius = UDim.new(0, 8)
+			local st = Instance.new("UIStroke")
+			st.Color = Color3.fromRGB(255, 42, 61)
+			st.Thickness = 2
+			st.Parent = banner
+
+			local icon = Instance.new("TextLabel")
+			icon.Size = UDim2.fromOffset(44, 44)
+			icon.Position = UDim2.new(0, 10, 0.5, -22)
+			icon.BackgroundColor3 = Color3.fromRGB(34, 16, 20)
+			icon.Font = Enum.Font.GothamBold
+			icon.TextSize = 22
+			icon.TextColor3 = Color3.fromRGB(255, 215, 70)
+			icon.Text = "★"
+			icon.ZIndex = 51
+			icon.Parent = banner
+			Instance.new("UICorner", icon).CornerRadius = UDim.new(0, 8)
+
+			local tLbl = Instance.new("TextLabel")
+			tLbl.Size = UDim2.new(1, -66, 0, 22)
+			tLbl.Position = UDim2.fromOffset(62, 10)
+			tLbl.BackgroundTransparency = 1
+			tLbl.Font = Enum.Font.GothamBold
+			tLbl.TextSize = 15
+			tLbl.TextXAlignment = Enum.TextXAlignment.Left
+			tLbl.TextColor3 = Color3.fromRGB(245, 243, 245)
+			tLbl.Text = titleText
+			tLbl.ZIndex = 51
+			tLbl.Parent = banner
+
+			local sLbl = Instance.new("TextLabel")
+			sLbl.Size = UDim2.new(1, -66, 0, 18)
+			sLbl.Position = UDim2.fromOffset(62, 34)
+			sLbl.BackgroundTransparency = 1
+			sLbl.Font = Enum.Font.GothamMedium
+			sLbl.TextSize = 12
+			sLbl.TextXAlignment = Enum.TextXAlignment.Left
+			sLbl.TextColor3 = Color3.fromRGB(180, 165, 170)
+			sLbl.Text = subText or ""
+			sLbl.ZIndex = 51
+			sLbl.Parent = banner
+
+			task.delay(4.2, function()
+				if activeBanner == banner then
+					activeBanner = nil
+				end
+				pcall(function()
+					banner:Destroy()
+				end)
+			end)
+		end)
+	end
+end
+
+local function isNearAscensionMachine()
+	local ch = LocalPlayer.Character
+	local hrp = ch and ch:FindFirstChild("HumanoidRootPart")
+	if not hrp then
+		return false
+	end
+	local spots = Fusion.peek(HubWarpService.Spots)
+	local spot = spots and spots["npc:ascension"]
+	if spot and spot.stand then
+		return flatDist(spot.stand.Position, hrp.Position) <= 28
+	end
+	return false
+end
+
+runAscensionAll = function()
+	if S.ascendRunning then
+		return
+	end
+	S.ascendRunning = true
+	task.spawn(function()
+		local ok, err = pcall(function()
+			-- Warp to the Ascension machine in Champion City if not near it
+			if not isNearAscensionMachine() then
+				S.ascendStatus = "Warping to Ascension machine..."
+				if not Fusion.peek(HubWarpService.Busy) then
+					pcall(HubWarpService.Warp, "npc:ascension")
+					local wEnd = os.clock() + 10
+					while not stopped and Fusion.peek(HubWarpService.Busy) and os.clock() < wEnd do
+						task.wait(0.25)
+					end
+					task.wait(0.5)
+				end
+			end
+
+			local ascendedThisRun = 0
+			local safety = 0
+			while not stopped and S.ascendRunning and safety < 80 do
+				safety += 1
+				local champs = Fusion.peek(DataService.Fusion.Champions) or {}
+				local equipped = Fusion.peek(DataService.Fusion.EquippedChampions) or equippedUids()
+				local function isEq(u)
+					return table.find(equipped, u) ~= nil
+				end
+
+				-- Pick best eligible target (equipped first, then highest stars / level)
+				local candidates = {}
+				for uid, c in pairs(champs) do
+					if type(c) == "table" and ChampionRules.starUpBlock(c) == nil then
+						table.insert(candidates, {
+							uid = uid,
+							eq = isEq(uid) and 0 or 1,
+							stars = c.stars or 0,
+							lvl = c.level or 1,
+							shiny = c.shiny and 0 or 1,
+						})
+					end
+				end
+				table.sort(candidates, function(a, b)
+					if a.eq ~= b.eq then return a.eq < b.eq end
+					if a.stars ~= b.stars then return a.stars > b.stars end
+					if a.shiny ~= b.shiny then return a.shiny < b.shiny end
+					return a.lvl > b.lvl
+				end)
+
+				local didOne = false
+				for _, cand in ipairs(candidates) do
+					local copies = ChampionRules.autoFill(champs, cand.uid, isEq, {})
+					if type(copies) == "table" and #copies > 0 then
+						local plan = ChampionRules.planStarUp(champs, cand.uid, copies, isEq)
+						if plan then
+							S.ascendStatus = string.format("Ascending %s (+%d★)...", tostring(cand.uid), plan.stars or 1)
+							local okF, resF = pcall(function()
+								return Network.FuseChampion:InvokeServer(cand.uid, copies)
+							end)
+							if okF and type(resF) == "table" and resF.success then
+								ascendedThisRun += 1
+								S.ascendCount += 1
+								didOne = true
+								task.wait(0.35)
+								break
+							end
+						end
+					end
+				end
+
+				if not didOne then
+					break
+				end
+			end
+
+			if ascendedThisRun > 0 then
+				S.ascendStatus = string.format("Done! Ascended %d champion(s)", ascendedThisRun)
+				showTopBanner(
+					"No Champions Left to Ascend",
+					string.format("Ascended %d champion(s) — nothing left to ascend.", ascendedThisRun)
+				)
+			else
+				S.ascendStatus = "Nothing to ascend"
+				showTopBanner(
+					"Nothing to Ascend",
+					"You have no eligible champions available to ascend."
+				)
+			end
+		end)
+		if not ok then
+			S.ascendStatus = "Error: " .. tostring(err):sub(1, 70)
+		end
+		S.ascendRunning = false
+	end)
+end
 
 -- Misc
 local miscPage = newPage("Misc", 4)

@@ -1240,7 +1240,7 @@ end)
 -- Steps requiring instanced runs/boss/evolution are reported cleanly while continuing other lines.
 ---------------------------------------------------------------------------------------------------
 
-local questState = { target = nil, orderedAt = 0, walking = false }
+local questState = { target = nil, orderedAt = 0, walking = false, acceptBlocked = {} }
 
 local function questWorldProgressText()
 	local ok, ctx = pcall(Fusion.peek, QuestContext)
@@ -1428,6 +1428,10 @@ task.spawn(function()
 						task.wait(0.8)
 						return
 					elseif not isAccepted and st ~= "in_progress" and not QuestLogic.lineLocked(line, ctx) then
+						local nowQ = os.clock()
+						if questState.acceptBlocked[qid] and questState.acceptBlocked[qid] > nowQ then
+							continue
+						end
 						if questState.walking then
 							Walker.stop()
 							questState.walking = false
@@ -1436,9 +1440,11 @@ task.spawn(function()
 						local okA, resA, errA = pcall(function()
 							return Network.AcceptNpcQuest:InvokeServer(line.defaultGiver, qid)
 						end)
-						if (not okA or not resA) and errA ~= "Already accepted" then
-							pcall(HubWarpService.Warp, "npc:" .. tostring(line.defaultGiver))
-							task.wait(2)
+						if not okA or not resA then
+							if errA ~= "Already accepted" then
+								questState.acceptBlocked[qid] = nowQ + 60
+							end
+							task.wait(0.8)
 						else
 							task.wait(0.8)
 						end
@@ -1474,38 +1480,8 @@ task.spawn(function()
 							end)
 							task.wait(1.2)
 							return
-						elseif qid == "alien_soldier_missions_4" then
-							if questState.walking then
-								Walker.stop()
-								questState.walking = false
-							end
-							local repaired = ctx.repaired or {}
-							if not repaired.alien_boss_portal then
-								S.questStatus = "Boss: Warping to gate & repairing portal..."
-								pcall(HubWarpService.Warp, "gate:alien")
-								task.wait(2)
-								pcall(function()
-									Network.RepairObject:InvokeServer("alien_boss_portal")
-								end)
-								task.wait(1.2)
-								return
-							end
-							S.questStatus = "Boss: Warping to gate & challenging Boss..."
-							if not Fusion.peek(HubWarpService.Busy) then
-								pcall(HubWarpService.Warp, "gate:alien")
-								local wEnd = os.clock() + 8
-								while not stopped and S.autoQuest and Fusion.peek(HubWarpService.Busy) and os.clock() < wEnd do
-									task.wait(0.25)
-								end
-							end
-							if S.autoQuest and not stopped then
-								local okB, resB = pcall(function()
-									return Network.ChallengeBoss:InvokeServer("alien")
-								end)
-								S.questStatus = okB and ("Boss: Challenge sent (" .. tostring(resB) .. ")") or ("Boss: " .. tostring(resB))
-								task.wait(5)
-							end
-							return
+						elseif qid == "alien_soldier_missions_4" or qid == "pirate_captain_missions_4" then
+							table.insert(manualNotes, qid .. " (Boss: use [03] Boss Farm)")
 						elseif qid == "alien_researcher_quests_3" then
 							-- Evolution skipped by user preference
 						-- World 2 (pirate)
@@ -1518,28 +1494,8 @@ task.spawn(function()
 						elseif qid == "bounty_hunter_quests_2" then
 							runQuestCombat(root.Position, "Officer", "Bounty Hunter: Officer Hunt")
 							return
-						elseif qid == "pirate_captain_missions_4" then
-							if questState.walking then
-								Walker.stop()
-								questState.walking = false
-							end
-							S.questStatus = "Pirate Boss: Warping to gate & challenging..."
-							if not Fusion.peek(HubWarpService.Busy) then
-								pcall(HubWarpService.Warp, "gate:pirate")
-								local wEnd = os.clock() + 8
-								while not stopped and S.autoQuest and Fusion.peek(HubWarpService.Busy) and os.clock() < wEnd do
-									task.wait(0.25)
-								end
-							end
-							if S.autoQuest and not stopped then
-								pcall(function()
-									Network.ChallengeBoss:InvokeServer("pirate")
-								end)
-								task.wait(5)
-							end
-							return
 						else
-							table.insert(manualNotes, qid .. " (mission/manual)")
+							table.insert(manualNotes, qid .. " (other place / manual)")
 						end
 					end
 				end

@@ -112,6 +112,7 @@ local S = {
 	questStatus = "Off",
 
 	oneShotRun = false,
+	runWorld = "pirate",
 	selectedRun = "pirate_lieutenant",
 	runStatus = "Off",
 
@@ -1711,7 +1712,7 @@ local T = {
 
 local HttpService = game:GetService("HttpService")
 local CONFIG_FILE = "ACX_hub_config.json"
-local Settings = { hideKey = "RightShift", autoQuest = false, questWorld = "pirate", questLine = "All", questMoveType = "Walk", bossFarm = false, bossWorld = "alien", bossMoveType = "Walk", oneShotRun = false, selectedRun = "pirate_lieutenant" } -- LeftShift is the game's Sprint
+local Settings = { hideKey = "RightShift", autoQuest = false, questWorld = "pirate", questLine = "All", questMoveType = "Walk", bossFarm = false, bossWorld = "alien", bossMoveType = "Walk", oneShotRun = false, runWorld = "pirate", selectedRun = "pirate_lieutenant" } -- LeftShift is the game's Sprint
 
 pcall(function()
 	if isfile and isfile(CONFIG_FILE) then
@@ -1740,6 +1741,9 @@ elseif Settings.bossFarm then
 	S.bossFarm = true
 elseif Settings.autoQuest then
 	S.autoQuest = true
+end
+if type(Settings.runWorld) == "string" and Settings.runWorld ~= "" then
+	S.runWorld = Settings.runWorld
 end
 if type(Settings.selectedRun) == "string" and Settings.selectedRun ~= "" then
 	S.selectedRun = Settings.selectedRun
@@ -2776,16 +2780,54 @@ end, function(v)
 	end
 	saveSettings()
 end)
+local RUNS_BY_WORLD = {
+	alien = {
+		{ id = "alien_corner", label = "Corner the General" },
+	},
+	pirate = {
+		{ id = "pirate_lieutenant", label = "The Stockade Keys" },
+		{ id = "pirate_jailbreak", label = "Jailbreak" },
+		{ id = "pirate_cove", label = "The Dig" },
+	},
+	city = {
+		{ id = "Raids", label = "Warp to Raids (Champion City)" },
+	},
+}
+
+dropList(farmPage, function()
+	return 'Run World: <font color="#FF2A3D">' .. tostring(S.runWorld) .. "</font>"
+end, function()
+	local worlds = {
+		{ id = "alien", right = "World 1" },
+		{ id = "pirate", right = "World 2" },
+		{ id = "city", right = "Champion City / Raids" },
+	}
+	local items = {}
+	for _, w in ipairs(worlds) do
+		table.insert(items, {
+			text = w.id,
+			right = w.right,
+			isOn = function()
+				return S.runWorld == w.id
+			end,
+			onClick = function()
+				S.runWorld = w.id
+				Settings.runWorld = w.id
+				local list = RUNS_BY_WORLD[w.id]
+				if list and list[1] then
+					S.selectedRun = list[1].id
+					Settings.selectedRun = list[1].id
+				end
+				saveSettings()
+			end,
+		})
+	end
+	return items
+end, nil, true)
 dropList(farmPage, function()
 	return 'Select Run: <font color="#FF2A3D">' .. tostring(S.selectedRun) .. "</font>"
 end, function()
-	local runs = {
-		{ id = "pirate_lieutenant", label = "The Stockade Keys (W2)" },
-		{ id = "pirate_jailbreak", label = "Jailbreak (W2)" },
-		{ id = "pirate_cove", label = "The Dig (W2)" },
-		{ id = "alien_corner", label = "Corner the General (W1)" },
-		{ id = "Raids", label = "Warp to Raids (City)" },
-	}
+	local runs = RUNS_BY_WORLD[S.runWorld] or {}
 	local items = {}
 	for _, r in ipairs(runs) do
 		table.insert(items, {
@@ -2802,7 +2844,9 @@ end, function()
 		})
 	end
 	return items
-end, nil, true)
+end, function()
+	return tostring(S.runWorld)
+end, true)
 info(farmPage, function()
 	return string.format("RUN :: %s", S.runStatus)
 end)

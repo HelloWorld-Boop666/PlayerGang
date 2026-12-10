@@ -74,6 +74,10 @@ local QuestLogic = require(ReplicatedStorage.Shared:WaitForChild("QuestLogic"))
 local ChestClaimants = require(ReplicatedStorage.Shared:WaitForChild("ChestClaimants"))
 local CharacterDefs = require(ReplicatedStorage.Shared:WaitForChild("CharacterDefs"))
 local QuestItems = require(ReplicatedStorage.Shared:WaitForChild("QuestItems"))
+local RaidMode
+pcall(function()
+	RaidMode = require(ReplicatedStorage.Config:WaitForChild("RaidMode"))
+end)
 restoreIdentity()
 
 local CollectionService = game:GetService("CollectionService")
@@ -1481,6 +1485,14 @@ task.spawn(function()
 					if questState.clearedAt == 0 then
 						questState.clearedAt = os.clock()
 					end
+					-- In multi-stage Raids, if an intermission appears, ready up for the next stage
+					if gs:GetAttribute("Intermission") or gs:GetAttribute("IntermissionEndsAt") then
+						pcall(function()
+							if Network.Raid_ReadyNextStage then
+								Network.Raid_ReadyNextStage:FireServer()
+							end
+						end)
+					end
 					local chest, chestId, chestPos, chestDist = findOpenableChest(root.Position)
 					if chest and chestId and chestPos then
 						if chestDist > 12 then
@@ -1635,7 +1647,63 @@ task.spawn(function()
 							task.wait(4)
 							return
 						elseif qid == "alien_soldier_missions_4" or qid == "pirate_captain_missions_4" then
-							table.insert(manualNotes, qid .. " (Boss: use [03] Boss Farm)")
+							local bw = (qid == "alien_soldier_missions_4") and "alien" or "pirate"
+							local portalId = bw .. "_boss_portal"
+							if questState.walking then
+								Walker.stop()
+								questState.walking = false
+							end
+							local repaired = ctx.repaired or {}
+							if not repaired[portalId] then
+								S.questStatus = "Boss (" .. bw .. "): Warping & repairing portal..."
+								pcall(HubWarpService.Warp, "gate:" .. bw)
+								task.wait(2.5)
+								pcall(function()
+									Network.RepairObject:InvokeServer(portalId)
+								end)
+								task.wait(1.2)
+								return
+							end
+							S.questStatus = "Boss (" .. bw .. "): Warping & challenging..."
+							if not Fusion.peek(HubWarpService.Busy) then
+								pcall(HubWarpService.Warp, "gate:" .. bw)
+								local wEnd = os.clock() + 8
+								while not stopped and S.autoQuest and Fusion.peek(HubWarpService.Busy) and os.clock() < wEnd do
+									task.wait(0.25)
+								end
+							end
+							if S.autoQuest and not stopped then
+								pcall(function()
+									Network.ChallengeBoss:InvokeServer(bw)
+								end)
+								task.wait(5)
+							end
+							return
+						elseif qid == "bounty_hunter_quests_3" then
+							if questState.walking then
+								Walker.stop()
+								questState.walking = false
+							end
+							S.questStatus = "Raid: Launching Marine Base..."
+							if not Fusion.peek(HubWarpService.Busy) then
+								pcall(HubWarpService.Warp, "Raids")
+								local wEnd = os.clock() + 8
+								while not stopped and S.autoQuest and Fusion.peek(HubWarpService.Busy) and os.clock() < wEnd do
+									task.wait(0.25)
+								end
+							end
+							if S.autoQuest and not stopped then
+								local introId = (RaidMode and RaidMode.INTRO) or "intro"
+								pcall(function()
+									Network.Lobby_SetChosenChallenge:FireServer(introId, 1)
+								end)
+								task.wait(0.6)
+								pcall(function()
+									Network.Lobby_SetReady:FireServer(true, 1)
+								end)
+								task.wait(4)
+							end
+							return
 						elseif qid == "alien_researcher_quests_3" then
 							-- Evolution skipped by user preference
 						-- World 2 (pirate)

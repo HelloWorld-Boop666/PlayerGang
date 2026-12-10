@@ -88,6 +88,11 @@ local S = {
 	engages = 0,
 	kills = 0,
 
+	farmRadius = false,
+	radiusPriority = "Nearest", -- Weakest | Strongest | Nearest | Farthest
+	radiusStatus = "Off",
+	radiusKills = 0,
+
 	autoStar = false,
 	starBanner = "alien",
 	starCount = 10,
@@ -119,8 +124,8 @@ end
 
 task.spawn(function()
 	while not stopped do
-		-- during Auto Farm the ults are always on, but only while a fight is running
-		local farmFight = S.autoFarm and LocalPlayer:GetAttribute("OverworldCombatState") == "in"
+		-- during Auto Farm or Farm Radius the ults are always on, but only while a fight is running
+		local farmFight = (S.autoFarm or S.farmRadius) and LocalPlayer:GetAttribute("OverworldCombatState") == "in"
 		if S.autoUlt or farmFight then
 			local roster = equippedUids()
 			local readyCount = 0
@@ -793,6 +798,138 @@ task.spawn(function()
 		end)
 		if not ok then
 			S.farmStatus = "Error: " .. tostring(err):sub(1, 80)
+		end
+		task.wait(0.2)
+	end
+end)
+
+---------------------------------------------------------------------------------------------------
+-- Farm Radius: stationary AoE-style farm inside ORDER_RANGE (110 studs). Never moves the player.
+-- Locks onto the chosen pack until it dies, unless the user changes radiusPriority (which
+-- immediately switches to the top pack for the new priority).
+---------------------------------------------------------------------------------------------------
+
+local radiusState = { target = nil, label = "", orderedAt = 0, wasFighting = false, lastPriority = nil }
+
+local function scoreRadiusPack(info, rootPos)
+	if S.radiusPriority == "Strongest" then
+		return -info.hp
+	elseif S.radiusPriority == "Weakest" then
+		return info.hp
+	elseif S.radiusPriority == "Farthest" then
+		return -flatDist(info.centroid, rootPos)
+	end
+	return flatDist(info.centroid, rootPos)
+end
+
+local function pickRadiusTarget(rootPos)
+	local best, bestScore
+	for _, info in ipairs(worldPacks()) do
+		local d = flatDist(info.centroid, rootPos)
+		if d <= ORDER_RANGE and packWanted(info) then
+			local sc = scoreRadiusPack(info, rootPos)
+			if not best or sc < bestScore or (sc == bestScore and d < flatDist(best.centroid, rootPos)) then
+				best, bestScore = info, sc
+			end
+		end
+	end
+	return best
+end
+
+task.spawn(function()
+	while not stopped do
+		local ok, err = pcall(function()
+			if not S.farmRadius then
+				radiusState.target = nil
+				radiusState.wasFighting = false
+				radiusState.lastPriority = nil
+				S.radiusStatus = "Off"
+				return
+			end
+			local root, hum = myRoot()
+			if not root or not hum or hum.Health <= 0 then
+				S.radiusStatus = "Waiting for the character"
+				return
+			end
+			if LocalPlayer:GetAttribute("OverworldCombatState") == "down" then
+				radiusState.target = nil
+				radiusState.wasFighting = false
+				S.radiusStatus = "Team down: waiting for the revive"
+				return
+			end
+
+			-- if priority changed, immediately switch to the best pack for the new priority
+			if radiusState.lastPriority ~= S.radiusPriority then
+				radiusState.lastPriority = S.radiusPriority
+				local nextInfo = pickRadiusTarget(root.Position)
+				if nextInfo then
+					if nextInfo.pack ~= radiusState.target then
+						radiusState.target = nextInfo.pack
+						radiusState.label = nextInfo.label
+						radiusState.orderedAt = 0
+						radiusState.wasFighting = false
+					end
+				else
+					radiusState.target = nil
+					radiusState.wasFighting = false
+				end
+			end
+
+			-- current target died?
+			if radiusState.target and not packAlive(radiusState.target) then
+				if radiusState.wasFighting then
+					S.radiusKills += 1
+				end
+				radiusState.target = nil
+				radiusState.wasFighting = false
+			end
+
+			-- pick a new target inside ORDER_RANGE if none locked
+			if not radiusState.target then
+				local info = pickRadiusTarget(root.Position)
+				if not info then
+					S.radiusStatus = string.format("No mob within %d studs", ORDER_RANGE)
+					return
+				end
+				radiusState.target = info.pack
+				radiusState.label = info.label
+				radiusState.orderedAt = 0
+				radiusState.wasFighting = false
+			end
+
+			local centroid = Packs.activeCentroid(radiusState.target)
+			if not centroid then
+				radiusState.target = nil
+				radiusState.wasFighting = false
+				return
+			end
+
+			local dist = flatDist(centroid, root.Position)
+			local fighting = isFighting(radiusState.target)
+			if fighting then
+				radiusState.wasFighting = true
+				S.radiusStatus = string.format("Fighting %s (%.0f studs)", radiusState.label, dist)
+				return
+			end
+
+			if dist > ORDER_RANGE then
+				-- mob wandered out of range before combat started
+				radiusState.target = nil
+				radiusState.wasFighting = false
+				S.radiusStatus = "Target left range: picking another"
+				return
+			end
+
+			local now = os.clock()
+			if now - radiusState.orderedAt >= 2.5 then
+				if engage(radiusState.target) then
+					radiusState.orderedAt = now
+				end
+			end
+			S.radiusStatus = string.format("Attacking %s (%.0f studs)", radiusState.label, dist)
+		end)
+		if not ok then
+			S.radiusStatus = "Error: " .. tostring(err):sub(1, 80)
 		end
 		task.wait(0.2)
 	end
@@ -1523,6 +1660,9 @@ toggle(farmPage, "Auto Farm", function()
 	return S.autoFarm
 end, function(v)
 	S.autoFarm = v
+	if v then
+		S.farmRadius = false
+	end
 end)
 
 -- Select Type (movement)
@@ -1606,6 +1746,44 @@ info(farmPage, function()
 end)
 info(farmPage, function()
 	return string.format("orders %d  |  kills %d  |  dashes %d  |  ult %s", S.engages, S.kills, S.dashes, S.ultStatus)
+end)
+
+section(farmPage, "Farm Radius")
+toggle(farmPage, "Farm Radius (stationary, max attack range)", function()
+	return S.farmRadius
+end, function(v)
+	S.farmRadius = v
+	if v then
+		S.autoFarm = false
+		pcall(Walker.stop)
+	end
+end)
+dropList(farmPage, function()
+	return 'Radius Priority: <font color="#FF2A3D">' .. S.radiusPriority .. "</font>"
+end, function()
+	local items = {}
+	local desc = {
+		Weakest = "least HP first",
+		Strongest = "most HP first",
+		Nearest = "closest first",
+		Farthest = "farthest in range first",
+	}
+	for _, p in ipairs({ "Weakest", "Strongest", "Nearest", "Farthest" }) do
+		table.insert(items, {
+			text = p,
+			right = desc[p],
+			isOn = function()
+				return S.radiusPriority == p
+			end,
+			onClick = function()
+				S.radiusPriority = p
+			end,
+		})
+	end
+	return items
+end, nil, true)
+info(farmPage, function()
+	return string.format("RADIUS :: %s  |  kills %d", S.radiusStatus, S.radiusKills)
 end)
 
 -- Auto Star
@@ -1722,7 +1900,7 @@ task.spawn(function()
 		local ls = LocalPlayer:FindFirstChild("leaderstats")
 		local gold = ls and ls:FindFirstChild("Gold")
 		local gems = ls and ls:FindFirstChild("Gems")
-		badge.Text = S.autoFarm and "● SYS: FARM" or (S.autoStar and "● SYS: STAR" or (S.autoUlt and "● SYS: ULT" or "● SYS: IDLE"))
+		badge.Text = S.autoFarm and "● SYS: FARM" or (S.farmRadius and "● SYS: RADIUS" or (S.autoStar and "● SYS: STAR" or (S.autoUlt and "● SYS: ULT" or "● SYS: IDLE")))
 		statusBar.Text = string.format(
 			'<font color="#FF2A3D">▸</font> Gold %s  |  Gems %s  |  %s',
 			gold and tostring(gold.Value) or "?",
@@ -1743,6 +1921,7 @@ function api.Destroy()
 	end
 	S.autoUlt = false
 	S.autoFarm = false
+	S.farmRadius = false
 	S.autoStar = false
 	pcall(Walker.stop)
 	stopped = true

@@ -960,6 +960,24 @@ end)
 
 local bossState = { target = nil, orderedAt = 0, walking = false }
 
+-- Auto-dismiss reward popups during Boss Farm / Auto Quest so MatchResults_SetVote("lobby", 1) fires faster
+pcall(function()
+	if Network.ResourcesGet_Show and Network.ResourcesGet_Dismissed then
+		table.insert(connections, Network.ResourcesGet_Show.OnClientEvent:Connect(function(_, opts)
+			if not stopped and (S.bossFarm or S.autoQuest) then
+				local popupId = type(opts) == "table" and opts.id or nil
+				task.delay(0.4, function()
+					if not stopped and (S.bossFarm or S.autoQuest) then
+						pcall(function()
+							Network.ResourcesGet_Dismissed:FireServer(popupId)
+						end)
+					end
+				end)
+			end
+		end))
+	end
+end)
+
 task.spawn(function()
 	local runHadBoss = false
 	while not stopped do

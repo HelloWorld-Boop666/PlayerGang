@@ -1564,20 +1564,21 @@ task.spawn(function()
 							return
 						elseif qid == "pirate_hunter_missions_1" then
 							local idAttr = QuestItems.ID_ATTRIBUTE or "QuestItemId"
-							local bestInst, bestId, bestPos, bestDist
+							local bestInst, bestId, bestPos, bestDist, bestPrompt
 							for _, inst in ipairs(CollectionService:GetTagged("QuestItem")) do
 								local itemId = inst:GetAttribute(idAttr)
-								if type(itemId) == "string" and string.find(itemId, "MapPiece", 1, true) and not questState.foundItems[itemId] then
+								local prompt = inst:FindFirstChildWhichIsA("ProximityPrompt", true)
+								if type(itemId) == "string" and string.find(itemId, "MapPiece", 1, true) and prompt and prompt.Enabled then
 									local pos = inst:IsA("Model") and inst:GetPivot().Position or (inst:IsA("BasePart") and inst.Position or nil)
 									if pos then
 										local d = (pos - root.Position).Magnitude
 										if not bestDist or d < bestDist then
-											bestInst, bestId, bestPos, bestDist = inst, itemId, pos, d
+											bestInst, bestId, bestPos, bestDist, bestPrompt = inst, itemId, pos, d, prompt
 										end
 									end
 								end
 							end
-							if bestInst and bestId and bestPos then
+							if bestInst and bestId and bestPos and bestPrompt then
 								if bestDist > 6 then
 									questState.walking = true
 									Walker.step(bestPos, 4, S.questMoveType)
@@ -1588,16 +1589,17 @@ task.spawn(function()
 										questState.walking = false
 									end
 									S.questStatus = "Torn Map: collecting " .. bestId .. "..."
-									local okF, resF = pcall(function()
-										return Network.FindQuestItem:InvokeServer(bestId)
-									end)
-									if okF and resF ~= false then
-										questState.foundItems[bestId] = true
+									if type(fireproximityprompt) == "function" then
+										pcall(fireproximityprompt, bestPrompt)
+									else
+										pcall(function()
+											Network.FindQuestItem:InvokeServer(qid)
+										end)
 									end
-									task.wait(0.8)
+									task.wait(1.0)
 								end
 							else
-								S.questStatus = "Torn Map: no map piece found nearby"
+								S.questStatus = "Torn Map: all nearby pieces collected"
 							end
 							return
 						elseif qid == "pirate_hunter_missions_2" then

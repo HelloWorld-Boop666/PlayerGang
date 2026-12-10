@@ -3884,17 +3884,36 @@ runAscensionAll = function()
 					return table.find(equipped, u) ~= nil
 				end
 
-				-- Pick best eligible target (equipped first, then highest stars / level)
-				local candidates = {}
+				-- Pick ONLY the single best primary copy per champion species (c.id):
+				-- equipped first -> highest stars -> shiny -> highest level.
+				-- Never ascends a duplicate copy when the main copy of that species is waiting for more fodder.
+				local bestBySpecies = {}
 				for uid, c in pairs(champs) do
-					if type(c) == "table" and ChampionRules.starUpBlock(c) == nil then
-						table.insert(candidates, {
+					if type(c) == "table" and c.id then
+						local entry = {
 							uid = uid,
+							id = c.id,
 							eq = isEq(uid) and 0 or 1,
 							stars = c.stars or 0,
 							lvl = c.level or 1,
 							shiny = c.shiny and 0 or 1,
-						})
+							canStarUp = ChampionRules.starUpBlock(c) == nil,
+						}
+						local prev = bestBySpecies[c.id]
+						local better = (prev == nil)
+							or (entry.eq < prev.eq)
+							or (entry.eq == prev.eq and entry.stars > prev.stars)
+							or (entry.eq == prev.eq and entry.stars == prev.stars and entry.shiny < prev.shiny)
+							or (entry.eq == prev.eq and entry.stars == prev.stars and entry.shiny == prev.shiny and entry.lvl > prev.lvl)
+						if better then
+							bestBySpecies[c.id] = entry
+						end
+					end
+				end
+				local candidates = {}
+				for _, e in pairs(bestBySpecies) do
+					if e.canStarUp then
+						table.insert(candidates, e)
 					end
 				end
 				table.sort(candidates, function(a, b)

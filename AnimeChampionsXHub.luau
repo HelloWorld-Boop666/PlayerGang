@@ -3578,8 +3578,11 @@ info(starPage, function()
 	return string.format("DISMANTLE :: %s  |  total %d", S.starDismantleStatus, S.starDismantled)
 end)
 
--- Auto Currency (below Auto Star)
-local traitPage = newPage("Auto Currency", 3)
+-- Auto Modes (below Auto Star)
+local modesPage = newPage("Auto Modes", 3)
+
+-- Auto Currency
+local traitPage = newPage("Auto Currency", 4)
 section(traitPage, "Auto Trait")
 toggle(traitPage, "Auto Trait", function()
 	return S.autoTrait
@@ -4320,7 +4323,7 @@ task.spawn(function()
 end)
 
 -- Misc
-local miscPage = newPage("Misc", 4)
+local miscPage = newPage("Misc", 5)
 section(miscPage, "Auto Ult")
 toggle(miscPage, "Auto Ult (equipped champions' abilities)", function()
 	return S.autoUlt
@@ -4356,7 +4359,7 @@ info(miscPage, function()
 end)
 
 -- Config
-local configPage = newPage("Config", 5)
+local configPage = newPage("Config", 6)
 section(configPage, "Interface")
 keybind(configPage, "Hide / show HUD key", function()
 	return Settings.hideKey

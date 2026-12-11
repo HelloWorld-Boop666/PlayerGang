@@ -85,10 +85,14 @@ end)
 local RaidMode
 local LobbyService
 local RaidOfferService
+local QuestsConfig
+local WeeklyChallengeRewards
 pcall(function()
 	RaidMode = require(ReplicatedStorage.Config:WaitForChild("RaidMode"))
 	LobbyService = require(Services:WaitForChild("ClientLobbyService"))
 	RaidOfferService = require(Services:WaitForChild("ClientRaidOfferService"))
+	QuestsConfig = require(ReplicatedStorage.Config:WaitForChild("Quests"))
+	WeeklyChallengeRewards = require(ReplicatedStorage.Shared:WaitForChild("WeeklyChallengeRewards"))
 end)
 restoreIdentity()
 
@@ -2284,6 +2288,45 @@ local function getOfferedRaidSet()
 	return set
 end
 
+local function formatRaidTimeLeft(secs)
+	local mins = math.max(1, math.ceil((tonumber(secs) or 0) / 60))
+	local d = math.floor(mins / 1440)
+	local h = math.floor((mins % 1440) / 60)
+	local m = mins % 60
+	if d > 0 then
+		return h > 0 and string.format("%dd %dh", d, h) or string.format("%dd", d)
+	elseif h > 0 then
+		return m > 0 and string.format("%dh %dm", h, m) or string.format("%dh", h)
+	else
+		return string.format("%dm", m)
+	end
+end
+
+local function getRaidFreeChestInfo(baseId)
+	if not (RaidOfferService and RaidOfferService.Keys and QuestsConfig and WeeklyChallengeRewards) then
+		return nil, nil
+	end
+	local okK, keys = pcall(Fusion.peek, RaidOfferService.Keys)
+	if not okK or type(keys) ~= "table" then
+		return nil, nil
+	end
+	local now = workspace:GetServerTimeNow()
+	local okD, day = pcall(QuestsConfig.dailyCurrentDay, now)
+	if not okD or not day then
+		return nil, nil
+	end
+	local okR, ready = pcall(WeeklyChallengeRewards.freeChestReady, keys, baseId, day, true)
+	if not okR then
+		return nil, nil
+	end
+	if ready then
+		return true, nil
+	end
+	local okN, nextReset = pcall(QuestsConfig.dailyNextResetAt, now)
+	local secsLeft = (okN and type(nextReset) == "number") and math.max(0, nextReset - now) or 0
+	return false, formatRaidTimeLeft(secsLeft)
+end
+
 task.spawn(function()
 	local raidHadMob = false
 	while not stopped do
@@ -3983,8 +4026,19 @@ end, function()
 	local hasOfferData = next(offered) ~= nil
 	for _, r in ipairs(RAID_LIST) do
 		local avail = (not hasOfferData) or offered[r.id] == true or (S.raidTier == 0 and r.id == "marines")
+		local chestReady, chestTime = getRaidFreeChestInfo(r.id)
+		local rowText
+		if not avail then
+			rowText = '<font color="#6E6A6E">' .. r.label .. "</font>"
+		elseif chestReady == true then
+			rowText = r.label .. '  <font color="#22C55E">[Free Chest]</font>'
+		elseif chestReady == false and chestTime then
+			rowText = r.label .. '  <font color="#F59E0B">[Chest: ' .. chestTime .. "]</font>"
+		else
+			rowText = r.label
+		end
 		table.insert(items, {
-			text = avail and r.label or ('<font color="#6E6A6E">' .. r.label .. "</font>"),
+			text = rowText,
 			right = avail and r.diff or "(out)",
 			isOn = function()
 				return avail and S.raidBase == r.id
@@ -4008,7 +4062,20 @@ end, function()
 	local keys = {}
 	for k in pairs(offered) do table.insert(keys, k) end
 	table.sort(keys)
-	return table.concat(keys, ",") .. ":" .. tostring(S.raidTier)
+	local fcdKey = ""
+	if RaidOfferService and RaidOfferService.Keys then
+		local okK, kTbl = pcall(Fusion.peek, RaidOfferService.Keys)
+		if okK and type(kTbl) == "table" and type(kTbl.freeChestDays) == "table" then
+			local parts = {}
+			for rk, rv in pairs(kTbl.freeChestDays) do
+				table.insert(parts, tostring(rk) .. "=" .. tostring(rv))
+			end
+			table.sort(parts)
+			fcdKey = table.concat(parts, ",")
+		end
+	end
+	local minBucket = math.floor(workspace:GetServerTimeNow() / 60)
+	return table.concat(keys, ",") .. ":" .. tostring(S.raidTier) .. ":" .. fcdKey .. ":" .. tostring(minBucket)
 end, true)
 
 dropList(modesPage, function()

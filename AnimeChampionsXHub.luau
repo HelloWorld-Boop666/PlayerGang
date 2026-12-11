@@ -551,18 +551,22 @@ local function worldPacks()
 			if not centroid then
 				return
 			end
-			local names, hp, parts = {}, 0, {}
+			local names, charIds, hp, parts = {}, {}, 0, {}
 			for _, m in ipairs(Packs.members(pack)) do
 				local cur = World:get(m, Comp.CurrentHealth) or 0
 				if cur > 0 then
 					local n = World:get(m, Comp.DisplayName) or "?"
 					names[n] = true
+					local cid = World:get(m, Comp.Character)
+					if cid then
+						charIds[tostring(cid)] = true
+					end
 					hp += cur
 					table.insert(parts, n)
 				end
 			end
 			if hp > 0 then
-				table.insert(list, { pack = pack, centroid = centroid, names = names, hp = hp, label = table.concat(parts, ", ") })
+				table.insert(list, { pack = pack, centroid = centroid, names = names, charIds = charIds, hp = hp, label = table.concat(parts, ", ") })
 			end
 		end)
 	end
@@ -1593,7 +1597,7 @@ end
 local function updateQuestItemTracker(rootPos)
 	local okCtx, ctx = pcall(Fusion.peek, QuestContext)
 	local qp = okCtx and type(ctx) == "table" and (ctx.questProgress or {}) or {}
-	local active = (qp.pirate_hunter_missions_1 ~= nil) or (qp.ninja_lightning_missions_1 ~= nil)
+	local active = (qp.pirate_hunter_missions_1 ~= nil) or (qp.ninja_lightning_missions_1 ~= nil) or (qp.city_veils_quests_2 ~= nil)
 	if not active then
 		if next(questVisuals) ~= nil then
 			clearQuestVisuals()
@@ -1683,10 +1687,19 @@ local function pickQuestPack(rootPos, filterName)
 	for _, info in ipairs(worldPacks()) do
 		local match = (filterName == nil)
 		if not match then
+			local fl = string.lower(filterName)
 			for n in pairs(info.names) do
-				if string.find(string.lower(n), string.lower(filterName), 1, true) then
+				if string.find(string.lower(n), fl, 1, true) then
 					match = true
 					break
+				end
+			end
+			if not match and info.charIds then
+				for cid in pairs(info.charIds) do
+					if string.lower(cid) == fl or string.find(string.lower(cid), fl, 1, true) then
+						match = true
+						break
+					end
 				end
 			end
 		end
@@ -1890,6 +1903,7 @@ task.spawn(function()
 						pcall(function()
 							Network.ClaimQuest:InvokeServer(qid)
 						end)
+						table.clear(questState.acceptBlocked)
 						task.wait(0.8)
 						return
 					elseif not isAccepted and st ~= "in_progress" and not QuestLogic.lineLocked(line, ctx) then
@@ -1901,9 +1915,10 @@ task.spawn(function()
 							Walker.stop()
 							questState.walking = false
 						end
-						S.questStatus = "Accepting " .. qid .. "..."
+						local giver = (QuestLogic.lineGiver and QuestLogic.lineGiver(line, ctx)) or line.defaultGiver
+						S.questStatus = "Accepting " .. qid .. " (" .. tostring(giver) .. ")..."
 						local okA, resA, errA = pcall(function()
-							return Network.AcceptNpcQuest:InvokeServer(line.defaultGiver, qid)
+							return Network.AcceptNpcQuest:InvokeServer(giver, qid)
 						end)
 						if not okA or not resA then
 							if errA ~= "Already accepted" then
@@ -2123,6 +2138,112 @@ task.spawn(function()
 						elseif qid == "pirate_hunter_digs_missions_2" then
 							focusPin()
 							launchQuestMission("pirate_deeper_dig", "Deeper Dig")
+							return
+						-- World 4 (city: Curse City)
+						elseif qid == "city_veils_quests_1" then
+							focusPin()
+							S.questStatus = "Veils: Meeting the Sorcerer..."
+							pcall(function()
+								if Network.MeetNpc then
+									Network.MeetNpc:FireServer("sorcerer")
+								end
+							end)
+							task.wait(1.0)
+							return
+						elseif qid == "city_veils_quests_2" then
+							focusPin()
+							collectQuestItem(root.Position, "Seal", "Binding Seal", qid)
+							return
+						elseif qid == "city_veils_quests_3" then
+							focusPin()
+							runQuestCombat(root.Position, "veil_vessel_1", "Veils: First Veil Vessel")
+							return
+						elseif qid == "city_veils_quests_4" then
+							focusPin()
+							runQuestCombat(root.Position, "veil_vessel_2", "Veils: Second Veil Vessel")
+							return
+						elseif qid == "city_veils_quests_5" then
+							focusPin()
+							local portalId = "city_boss_portal"
+							local repaired = ctx.repaired or {}
+							if not repaired[portalId] then
+								S.questStatus = "Veils: Repairing city_boss_portal..."
+								if not Fusion.peek(HubWarpService.Busy) then
+									pcall(HubWarpService.Warp, "gate:city")
+									task.wait(2.5)
+								end
+								local okR, resR = pcall(function()
+									return Network.RepairObject:InvokeServer(portalId)
+								end)
+								if not okR or not resR then
+									table.insert(manualNotes, "Veils: Need Gold to repair Boss Portal")
+									continue
+								end
+								task.wait(1.2)
+								return
+							end
+							S.questStatus = "Veils: Challenging City Boss..."
+							if not Fusion.peek(HubWarpService.Busy) then
+								pcall(HubWarpService.Warp, "gate:city")
+								local wEnd = os.clock() + 8
+								while not stopped and S.autoQuest and Fusion.peek(HubWarpService.Busy) and os.clock() < wEnd do
+									task.wait(0.25)
+								end
+							end
+							pcall(function()
+								Network.ChallengeBoss:InvokeServer("city")
+							end)
+							task.wait(4.0)
+							return
+						elseif qid == "city_training_missions_1" then
+							focusPin()
+							local prog = ctx.questProgress[qid]
+							local counts = type(prog) == "table" and type(prog.counts) == "table" and prog.counts or {}
+							local buds = tonumber(counts[3]) or 0
+							local malf = tonumber(counts[2]) or 0
+							if buds < 10 then
+								runQuestCombat(root.Position, "Weeping Bud", string.format("Homework: Bud Tears (%d/10)", buds))
+							elseif malf < 50 then
+								runQuestCombat(root.Position, "Malformed Curse", string.format("Homework: Malformed (%d/50)", malf))
+							else
+								runQuestCombat(root.Position, nil, string.format("Homework: Curses (%d/300)", tonumber(counts[1]) or 0))
+							end
+							return
+						elseif qid == "city_training_missions_2" then
+							focusPin()
+							launchQuestMission("city_drill_chant", "Lesson: The Chant")
+							return
+						elseif qid == "city_training_missions_3" then
+							focusPin()
+							launchQuestMission("city_drill_wall", "Lesson: The Wall")
+							return
+						elseif qid == "city_training_missions_4" then
+							focusPin()
+							launchQuestMission("city_nest", "Lesson: The Nest")
+							return
+						elseif qid == "city_training_missions_5" then
+							focusPin()
+							launchQuestMission("city_exam", "The Exam")
+							return
+						elseif qid == "city_far_veil_missions_1" then
+							focusPin()
+							launchQuestMission("city_quiet_veil", "The Quiet Veil")
+							return
+						elseif qid == "city_far_veil_missions_2" then
+							focusPin()
+							runQuestCombat(root.Position, nil, "Far Veil: Toughen Up (500)")
+							return
+						elseif qid == "city_far_veil_missions_3" then
+							focusPin()
+							launchQuestMission("city_deep_veil", "The Deep Veil")
+							return
+						elseif qid == "city_far_veil_missions_4" then
+							focusPin()
+							runQuestCombat(root.Position, "veil_vessel_2", "Far Veil: Crack Vessels (5)")
+							return
+						elseif qid == "city_far_veil_missions_5" then
+							focusPin()
+							launchQuestMission("city_veil_chase", "The Chase")
 							return
 						else
 							table.insert(manualNotes, qid .. " (other place / manual)")

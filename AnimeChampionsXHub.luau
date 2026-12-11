@@ -84,9 +84,11 @@ pcall(function()
 end)
 local RaidMode
 local LobbyService
+local RaidOfferService
 pcall(function()
 	RaidMode = require(ReplicatedStorage.Config:WaitForChild("RaidMode"))
 	LobbyService = require(Services:WaitForChild("ClientLobbyService"))
+	RaidOfferService = require(Services:WaitForChild("ClientRaidOfferService"))
 end)
 restoreIdentity()
 
@@ -182,7 +184,7 @@ local S = {
 -- so the champions stay close and start hitting faster.
 local ORDER_RANGE = 110
 local CLOSE_RANGE = 14
-local TWEEN_SPEED = 72 -- safely below MovementConfig.DASH_SPEED (90)
+local TWEEN_SPEED = 64 -- well below MovementConfig.DASH_SPEED (90)
 local DEFAULT_MAGNET_RADIUS = (DropVisuals and DropVisuals.item and DropVisuals.item.magnetRadius) or 20
 
 local function applyMagnet()
@@ -788,8 +790,9 @@ table.insert(connections, RunService.Heartbeat:Connect(function(dt)
 			local dir = flatVec / flatMag
 			local nextXZ = Vector3.new(pos.X + dir.X * stepDist, pos.Y, pos.Z + dir.Z * stepDist)
 			local standHeight = hum.HipHeight + root.Size.Y / 2
-			local ground = MapGround.find(nextXZ, { above = 14, below = 28, exclude = { LocalPlayer.Character } })
-			local nextY = ground and (ground.Position.Y + standHeight) or pos.Y
+			local ground = MapGround.find(nextXZ, { above = 5, below = 22, exclude = { LocalPlayer.Character } })
+			local targetY = ground and (ground.Position.Y + standHeight) or pos.Y
+			local nextY = pos.Y + math.clamp(targetY - pos.Y, -stepDist, stepDist)
 			local nextPos = Vector3.new(nextXZ.X, nextY, nextXZ.Z)
 			root.AssemblyLinearVelocity = Vector3.zero
 			root.AssemblyAngularVelocity = Vector3.zero
@@ -2098,6 +2101,8 @@ end)
 -- opens any chest, disables itself in ACX_hub_config.json, and votes Return ("lobby").
 ---------------------------------------------------------------------------------------------------
 
+local Settings, saveSettings, showTopBanner
+
 local runState = { target = nil, orderedAt = 0, walking = false, clearedAt = 0 }
 
 task.spawn(function()
@@ -2264,6 +2269,21 @@ end)
 
 local raidState = { target = nil, orderedAt = 0, walking = false, clearedAt = 0 }
 
+local function getOfferedRaidSet()
+	local set = {}
+	if RaidOfferService and RaidOfferService.OfferedPairs then
+		local okO, pairsList = pcall(Fusion.peek, RaidOfferService.OfferedPairs)
+		if okO and type(pairsList) == "table" then
+			for _, p in ipairs(pairsList) do
+				if type(p) == "table" and p.baseId then
+					set[p.baseId] = true
+				end
+			end
+		end
+	end
+	return set
+end
+
 task.spawn(function()
 	local raidHadMob = false
 	while not stopped do
@@ -2345,15 +2365,56 @@ task.spawn(function()
 					return
 				end
 
-				-- Intermission between Raid stages
-				if gs:GetAttribute("Intermission") or gs:GetAttribute("IntermissionEndsAt") then
-					S.raidStatus = label .. ": readying next stage..."
-					pcall(function()
-						if Network.Raid_ReadyNextStage then
-							Network.Raid_ReadyNextStage:FireServer()
-						end
+				-- Intermission between Raid stages (RaidIntermission JSON attribute on GamemodeState)
+				local rawInter = gs:GetAttribute("RaidIntermission")
+				if type(rawInter) == "string" and #rawInter > 2 then
+					if raidState.walking then
+						Walker.stop()
+						raidState.walking = false
+					end
+					raidState.clearedAt = 0
+					raidHadMob = false
+					local okJ, inter = pcall(function()
+						return game:GetService("HttpService"):JSONDecode(rawInter)
 					end)
-					task.wait(1.0)
+					if okJ and type(inter) == "table" then
+						local myUid = tostring(LocalPlayer.UserId)
+						local myVote = type(inter.votes) == "table" and inter.votes[myUid]
+						if not inter.chosen and not myVote and type(inter.cards) == "table" and #inter.cards > 0 then
+							local pick = inter.cards[math.random(1, #inter.cards)]
+							S.raidStatus = "Voting card: " .. tostring(pick)
+							pcall(function()
+								if Network.Raid_VoteCard then
+									Network.Raid_VoteCard:FireServer(pick)
+								end
+							end)
+							task.wait(0.8)
+							return
+						end
+						if inter.chosen then
+							local alreadyReady = false
+							if type(inter.ready) == "table" then
+								for _, u in ipairs(inter.ready) do
+									if tostring(u) == myUid then
+										alreadyReady = true
+										break
+									end
+								end
+							end
+							if not alreadyReady then
+								S.raidStatus = string.format("Stage %s ready (Next Stage)...", tostring(inter.nextStage or "?"))
+								pcall(function()
+									if Network.Raid_ReadyNextStage then
+										Network.Raid_ReadyNextStage:FireServer()
+									end
+								end)
+								task.wait(1.0)
+								return
+							end
+						end
+					end
+					S.raidStatus = "Raid intermission..."
+					task.wait(0.5)
 					return
 				end
 
@@ -2415,14 +2476,26 @@ task.spawn(function()
 				return
 			end
 
-			-- In Overworld / City: ensure we are at Raids & in a lobby, then choose raid + tier + ready
+			-- In Overworld / City: ensure we are in Champion City & in a lobby, then choose raid + tier + ready
 			if next(bossState.openedChests) ~= nil then
 				table.clear(bossState.openedChests)
 			end
+			local offered = getOfferedRaidSet()
+			if next(offered) ~= nil and not offered[S.raidBase] and not (S.raidTier == 0 and S.raidBase == "marines") then
+				S.raidStatus = tostring(S.raidBase) .. " is (out) today"
+				S.raidOneShot = false
+				S.raidLoop = false
+				Settings.raidOneShot = false
+				Settings.raidLoop = false
+				saveSettings()
+				if showTopBanner then
+					showTopBanner("Raid Unavailable", tostring(S.raidBase) .. " is currently out of rotation.")
+				end
+				return
+			end
 			local inLobby = LobbyService and LobbyService.CurrentLobby and (Fusion.peek(LobbyService.CurrentLobby) ~= nil)
 			if not inLobby then
-				local mapId = LocalPlayer:GetAttribute("MapId")
-				if mapId ~= "champion_city" then
+				if currentWorld() ~= "champion_city" then
 					S.raidStatus = "Warping to Raids (Champion City)..."
 					if not Fusion.peek(HubWarpService.Busy) then
 						pcall(HubWarpService.Warp, "Raids")
@@ -2434,7 +2507,7 @@ task.spawn(function()
 					task.wait(0.8)
 					return
 				end
-				-- Look for a RaidPrompt part and walk/trigger it to create a lobby
+				-- Look for RaidPrompt (RaidTrigger) and walk/trigger it
 				local promptTag = (RaidMode and RaidMode.PROMPT_TAG) or "RaidPrompt"
 				local bestPart, bestDist
 				for _, inst in ipairs(CollectionService:GetTagged(promptTag)) do
@@ -2472,11 +2545,26 @@ task.spawn(function()
 					Network.Lobby_SetChosenChallenge:FireServer(S.raidBase, S.raidTier)
 				end
 			end)
-			task.wait(0.6)
-			pcall(function()
-				Network.Lobby_SetReady:FireServer(true, 1)
-			end)
-			task.wait(3.5)
+			-- Wait for server to create the lobby before firing Lobby_SetReady (prevents "You're not in a party")
+			local lEnd = os.clock() + 2.5
+			local created = false
+			while not stopped and (S.raidOneShot or S.raidLoop) and os.clock() < lEnd do
+				if LobbyService and LobbyService.CurrentLobby and Fusion.peek(LobbyService.CurrentLobby) ~= nil then
+					created = true
+					break
+				end
+				task.wait(0.2)
+			end
+			if created then
+				S.raidStatus = "Lobby ready! Starting Raid..."
+				pcall(function()
+					Network.Lobby_SetReady:FireServer(true, 1)
+				end)
+				task.wait(3.5)
+			else
+				S.raidStatus = string.format("Raid rejected (try Tier 0 Intro if Tier %d is locked)", S.raidTier)
+				task.wait(2.5)
+			end
 		end)
 		if not ok then
 			S.raidStatus = "Error: " .. tostring(err):sub(1, 80)
@@ -2511,7 +2599,7 @@ local T = {
 
 local HttpService = game:GetService("HttpService")
 local CONFIG_FILE = "ACX_hub_config.json"
-local Settings = { hideKey = "RightShift", autoQuest = false, questWorld = "pirate", questLine = "All", questMoveType = "Walk", bossFarm = false, bossWorld = "alien", bossMoveType = "Walk", oneShotRun = false, runWorld = "pirate", selectedRun = "pirate_lieutenant", runMoveType = "Walk", magnetDrops = false, magnetRadius = 120, raidOneShot = false, raidLoop = false, raidBase = "marines", raidTier = 0, raidMoveType = "Walk" } -- LeftShift is the game's Sprint
+Settings = { hideKey = "RightShift", autoQuest = false, questWorld = "pirate", questLine = "All", questMoveType = "Walk", bossFarm = false, bossWorld = "alien", bossMoveType = "Walk", oneShotRun = false, runWorld = "pirate", selectedRun = "pirate_lieutenant", runMoveType = "Walk", magnetDrops = false, magnetRadius = 120, raidOneShot = false, raidLoop = false, raidBase = "marines", raidTier = 0, raidMoveType = "Walk" } -- LeftShift is the game's Sprint
 
 pcall(function()
 	if isfile and isfile(CONFIG_FILE) then
@@ -2527,7 +2615,7 @@ end) then
 	Settings.hideKey = "RightShift"
 end
 
-local function saveSettings()
+function saveSettings()
 	pcall(function()
 		writefile(CONFIG_FILE, HttpService:JSONEncode(Settings))
 	end)
@@ -3891,14 +3979,23 @@ dropList(modesPage, function()
 	return 'Select Raid: <font color="#FF2A3D">' .. name .. "</font>"
 end, function()
 	local items = {}
+	local offered = getOfferedRaidSet()
+	local hasOfferData = next(offered) ~= nil
 	for _, r in ipairs(RAID_LIST) do
+		local avail = (not hasOfferData) or offered[r.id] == true or (S.raidTier == 0 and r.id == "marines")
 		table.insert(items, {
-			text = r.label,
-			right = r.diff,
+			text = avail and r.label or ('<font color="#6E6A6E">' .. r.label .. "</font>"),
+			right = avail and r.diff or "(out)",
 			isOn = function()
-				return S.raidBase == r.id
+				return avail and S.raidBase == r.id
 			end,
 			onClick = function()
+				if not avail then
+					if showTopBanner then
+						showTopBanner("Raid Unavailable", r.label .. " is currently out of rotation (out).")
+					end
+					return
+				end
 				S.raidBase = r.id
 				Settings.raidBase = r.id
 				saveSettings()
@@ -3906,7 +4003,13 @@ end, function()
 		})
 	end
 	return items
-end, nil, true)
+end, function()
+	local offered = getOfferedRaidSet()
+	local keys = {}
+	for k in pairs(offered) do table.insert(keys, k) end
+	table.sort(keys)
+	return table.concat(keys, ",") .. ":" .. tostring(S.raidTier)
+end, true)
 
 dropList(modesPage, function()
 	local tLabel = S.raidTier == 0 and "Tier 0 (Intro)" or ("Tier " .. tostring(S.raidTier))
@@ -4134,7 +4237,6 @@ info(traitPage, function()
 	return string.format("rolls %d  |  last: %s  |  tokens: %d", S.traitRolls, tostring(S.lastRolledTrait), items[cur] or 0)
 end)
 
-local showTopBanner
 local runAscensionAll
 section(traitPage, "Auto Ascension")
 toggle(traitPage, "Ascension All (warp & ascend all eligible)", function()

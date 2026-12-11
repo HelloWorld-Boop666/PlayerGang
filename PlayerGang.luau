@@ -2850,7 +2850,41 @@ task.spawn(function()
 		end
 		return nil
 	end
+	local disabledIdled = {}
+	local function syncIdledHooks()
+		if not (getconnections and module) then
+			return
+		end
+		if S.antiAfk and not stopped then
+			local okC, conns = pcall(getconnections, LocalPlayer.Idled)
+			if okC and type(conns) == "table" then
+				for _, c in ipairs(conns) do
+					if c.Enabled and c.Function then
+						local okE, env = pcall(getfenv, c.Function)
+						if okE and env and rawget(env, "script") == module then
+							pcall(function() c:Disable() end)
+							disabledIdled[c] = true
+						end
+					end
+				end
+			end
+		else
+			for c in pairs(disabledIdled) do
+				pcall(function() c:Enable() end)
+			end
+			table.clear(disabledIdled)
+		end
+	end
+	table.insert(connections, {
+		Disconnect = function()
+			for c in pairs(disabledIdled) do
+				pcall(function() c:Enable() end)
+			end
+			table.clear(disabledIdled)
+		end,
+	})
 	while not stopped do
+		syncIdledHooks()
 		if S.antiAfk then
 			loopFn = loopFn or findLoop()
 			if loopFn then
@@ -4028,6 +4062,15 @@ do
 		return out
 	end
 
+	local rowConns = {}
+	table.insert(connections, {
+		Disconnect = function()
+			for _, rc in pairs(rowConns) do
+				pcall(rc.Disconnect, rc)
+			end
+			table.clear(rowConns)
+		end,
+	})
 	local function refresh()
 		local mobs = worldMobs()
 		local names = {}
@@ -4043,6 +4086,10 @@ do
 		end)
 		for name, r in pairs(rows) do
 			if not mobs[name] then
+				if rowConns[name] then
+					pcall(rowConns[name].Disconnect, rowConns[name])
+					rowConns[name] = nil
+				end
 				r:Destroy()
 				rows[name] = nil
 			end
@@ -4064,10 +4111,10 @@ do
 					Parent = list,
 				}, { corner(5), make("UIPadding", { PaddingLeft = UDim.new(0, 10) }) })
 				rows[name] = r
-				table.insert(connections, r.MouseButton1Click:Connect(function()
+				rowConns[name] = r.MouseButton1Click:Connect(function()
 					S.selectedMobs[name] = not S.selectedMobs[name] or nil
 					refresh()
-				end))
+				end)
 			end
 			local on = S.selectedMobs[name] == true
 			r.LayoutOrder = i
@@ -4112,22 +4159,35 @@ section(movePage, "Character")
 do
 	local gameSpeed -- last WalkSpeed the game itself set
 	local hookedHum
+	local wsConn
+	table.insert(connections, {
+		Disconnect = function()
+			if wsConn then
+				pcall(wsConn.Disconnect, wsConn)
+				wsConn = nil
+			end
+		end,
+	})
 	local function apply()
 		local hum = getHumanoid()
 		if not hum then
 			return
 		end
 		if hum ~= hookedHum then
+			if wsConn then
+				pcall(wsConn.Disconnect, wsConn)
+				wsConn = nil
+			end
 			hookedHum = hum
 			gameSpeed = hum.WalkSpeed
-			table.insert(connections, hum:GetPropertyChangedSignal("WalkSpeed"):Connect(function()
+			wsConn = hum:GetPropertyChangedSignal("WalkSpeed"):Connect(function()
 				if not S.walkSpeedOn or stopped then
 					gameSpeed = hum.WalkSpeed
 				elseif hum.WalkSpeed ~= S.walkSpeed then
 					gameSpeed = hum.WalkSpeed
 					hum.WalkSpeed = S.walkSpeed
 				end
-			end))
+			end)
 		end
 		if S.walkSpeedOn and not stopped then
 			if hum.WalkSpeed ~= S.walkSpeed then
@@ -4630,6 +4690,15 @@ local passiveList = make("Frame", {
 	Parent = shadowPage,
 }, { make("UIListLayout", { Padding = UDim.new(0, 3), SortOrder = Enum.SortOrder.LayoutOrder }) })
 local passiveRows, passiveKey = {}, nil
+local passiveConns = {}
+table.insert(connections, {
+	Disconnect = function()
+		for _, pc in ipairs(passiveConns) do
+			pcall(pc.Disconnect, pc)
+		end
+		table.clear(passiveConns)
+	end,
+})
 local function rebuildPassiveList()
 	local owned = Core.Data and Core.Data.Shadows or {}
 	local invList
@@ -4648,6 +4717,10 @@ local function rebuildPassiveList()
 	local key = table.concat(keyParts, "|")
 	if key ~= passiveKey then
 		passiveKey = key
+		for _, pc in ipairs(passiveConns) do
+			pcall(pc.Disconnect, pc)
+		end
+		table.clear(passiveConns)
 		for _, b in pairs(passiveRows) do
 			b:Destroy()
 		end
@@ -4675,7 +4748,7 @@ local function rebuildPassiveList()
 				Parent = passiveList,
 			}, { corner(4), make("UIPadding", { PaddingLeft = UDim.new(0, 10) }) })
 			passiveRows[e.id] = b
-			table.insert(connections, b.MouseButton1Click:Connect(function()
+			table.insert(passiveConns, b.MouseButton1Click:Connect(function()
 				S.passiveShadow = e.id
 				S.passiveTeam = nil -- picking one character leaves team mode
 				passiveBlocked = nil
@@ -5043,6 +5116,15 @@ local fuseList = make("Frame", {
 	Parent = starPage,
 }, { make("UIListLayout", { Padding = UDim.new(0, 3), SortOrder = Enum.SortOrder.LayoutOrder }) })
 local fuseRows, fuseKey = {}, nil
+local fuseConns = {}
+table.insert(connections, {
+	Disconnect = function()
+		for _, fc in ipairs(fuseConns) do
+			pcall(fc.Disconnect, fc)
+		end
+		table.clear(fuseConns)
+	end,
+})
 local function rebuildFuseList()
 	local owned = Core.Data and Core.Data.Shadows or {}
 	-- order mirrors the game's character inventory (its cards' LayoutOrder follow the inventory sort)
@@ -5061,6 +5143,10 @@ local function rebuildFuseList()
 	local key = table.concat(keyParts, "|")
 	if key ~= fuseKey then
 		fuseKey = key
+		for _, fc in ipairs(fuseConns) do
+			pcall(fc.Disconnect, fc)
+		end
+		table.clear(fuseConns)
 		for _, b in pairs(fuseRows) do
 			b:Destroy()
 		end
@@ -5099,7 +5185,7 @@ local function rebuildFuseList()
 			}, { corner(4), make("UIPadding", { PaddingLeft = UDim.new(0, 10) }) })
 			b:SetAttribute("ShadowId", e.id)
 			fuseRows[e.id] = b
-			table.insert(connections, b.MouseButton1Click:Connect(function()
+			table.insert(fuseConns, b.MouseButton1Click:Connect(function()
 				Bridge:FireServer("General", "AntiAfk", "Fuse_Select", e.id)
 			end))
 		end

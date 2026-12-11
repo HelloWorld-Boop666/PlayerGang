@@ -18,6 +18,7 @@
 
 local Players = game:GetService("Players")
 local UserInputService = game:GetService("UserInputService")
+local VirtualUser = game:GetService("VirtualUser")
 
 local LocalPlayer = Players.LocalPlayer
 local genv = getgenv and getgenv() or _G
@@ -87,12 +88,16 @@ local LobbyService
 local RaidOfferService
 local QuestsConfig
 local WeeklyChallengeRewards
+local TowerMode
+local MatchResultsService
 pcall(function()
 	RaidMode = require(ReplicatedStorage.Config:WaitForChild("RaidMode"))
 	LobbyService = require(Services:WaitForChild("ClientLobbyService"))
 	RaidOfferService = require(Services:WaitForChild("ClientRaidOfferService"))
 	QuestsConfig = require(ReplicatedStorage.Config:WaitForChild("Quests"))
 	WeeklyChallengeRewards = require(ReplicatedStorage.Shared:WaitForChild("WeeklyChallengeRewards"))
+	TowerMode = require(ReplicatedStorage.Config:WaitForChild("TowerMode"))
+	MatchResultsService = require(Services:WaitForChild("ClientMatchResultsService"))
 end)
 restoreIdentity()
 
@@ -175,6 +180,16 @@ local S = {
 	raidClears = 0,
 	raidStatus = "Off",
 
+	autoTower = false,
+	towerAutoRetry = false,
+	towerId = "infinite",
+	towerMoveType = "Walk",
+	towerFloor = 0,
+	towerStatus = "Off",
+
+	antiAfk = true,
+	antiAfkBlocked = 0,
+
 	autoStatReroll = false,
 	statChampionUid = nil,
 	statLocked = {}, -- [statId] = true
@@ -188,7 +203,7 @@ local S = {
 -- so the champions stay close and start hitting faster.
 local ORDER_RANGE = 110
 local CLOSE_RANGE = 14
-local TWEEN_SPEED = 64 -- well below MovementConfig.DASH_SPEED (90)
+local TWEEN_SPEED = 50 -- safe margin below server anti-clip/speed checks
 local DEFAULT_MAGNET_RADIUS = (DropVisuals and DropVisuals.item and DropVisuals.item.magnetRadius) or 20
 
 local function applyMagnet()
@@ -659,6 +674,7 @@ local Walker = {
 	lastClimbJump = 0,
 	noBoostWithin = 0, -- no dash when closer than this to the goal (set by the farm)
 	moveType = nil, -- optional override ("Walk" | "Tween Teleport"); nil uses S.moveType
+	tweenCooldownUntil = 0,
 }
 
 local function computePath(from, goal)
@@ -739,6 +755,10 @@ function Walker.step(goal, noBoostWithin, moveType)
 	end
 end
 
+local tweenRayParams = RaycastParams.new()
+tweenRayParams.FilterType = Enum.RaycastFilterType.Exclude
+local tweenRayChar = nil
+
 table.insert(connections, RunService.Heartbeat:Connect(function(dt)
 	if not Walker.active or not Walker.goal then
 		return
@@ -787,23 +807,43 @@ table.insert(connections, RunService.Heartbeat:Connect(function(dt)
 	end
 
 	if activeMoveType == "Tween Teleport" then
-		local flatVec = Vector3.new(target.X - pos.X, 0, target.Z - pos.Z)
-		local flatMag = flatVec.Magnitude
-		if flatMag > 0.25 then
-			local stepDist = math.min(TWEEN_SPEED * math.min(dt, 0.05), flatMag)
-			local dir = flatVec / flatMag
-			local nextXZ = Vector3.new(pos.X + dir.X * stepDist, pos.Y, pos.Z + dir.Z * stepDist)
-			local standHeight = hum.HipHeight + root.Size.Y / 2
-			local ground = MapGround.find(nextXZ, { above = 5, below = 22, exclude = { LocalPlayer.Character } })
-			local targetY = ground and (ground.Position.Y + standHeight) or pos.Y
-			local nextY = pos.Y + math.clamp(targetY - pos.Y, -stepDist, stepDist)
-			local nextPos = Vector3.new(nextXZ.X, nextY, nextXZ.Z)
-			root.AssemblyLinearVelocity = Vector3.zero
-			root.AssemblyAngularVelocity = Vector3.zero
-			root.CFrame = CFrame.lookAt(nextPos, Vector3.new(target.X, nextY, target.Z))
+		-- Detect server rubberband/snapback (> 22 studs in one frame) and cool down to Walk
+		if Walker.lastPos and (pos - Walker.lastPos).Magnitude > 22 then
+			Walker.tweenCooldownUntil = now + 2.5
+			Walker.waypoints = nil
+			Walker.pathGoal = nil
 		end
-		Walker.lastPos = root.Position
-		return
+		if wps and now >= (Walker.tweenCooldownUntil or 0) then
+			local flatVec = Vector3.new(target.X - pos.X, 0, target.Z - pos.Z)
+			local flatMag = flatVec.Magnitude
+			if flatMag > 0.25 then
+				local stepDist = math.min(TWEEN_SPEED * math.min(dt, 0.05), flatMag)
+				local dir = flatVec / flatMag
+				if tweenRayChar ~= LocalPlayer.Character then
+					tweenRayChar = LocalPlayer.Character
+					tweenRayParams.FilterDescendantsInstances = tweenRayChar and { tweenRayChar } or {}
+				end
+				local wallHit = workspace:Raycast(Vector3.new(pos.X, pos.Y + 0.5, pos.Z), dir * (stepDist + 2.5), tweenRayParams)
+				local blocked = wallHit and wallHit.Instance and wallHit.Instance.CanCollide
+				local nextXZ = Vector3.new(pos.X + dir.X * stepDist, pos.Y, pos.Z + dir.Z * stepDist)
+				local standHeight = hum.HipHeight + root.Size.Y / 2
+				local ground = MapGround.find(nextXZ, { above = 5, below = 16, exclude = { LocalPlayer.Character } })
+				local targetY = ground and (ground.Position.Y + standHeight) or nil
+				local steep = targetY and math.abs(targetY - pos.Y) > 6
+				if not blocked and targetY and not steep then
+					local nextY = pos.Y + math.clamp(targetY - pos.Y, -stepDist, stepDist)
+					local nextPos = Vector3.new(nextXZ.X, nextY, nextXZ.Z)
+					root.AssemblyLinearVelocity = Vector3.zero
+					root.AssemblyAngularVelocity = Vector3.zero
+					root.CFrame = CFrame.lookAt(nextPos, Vector3.new(target.X, nextY, target.Z))
+					Walker.lastPos = root.Position
+					return
+				end
+			else
+				Walker.lastPos = root.Position
+				return
+			end
+		end
 	end
 
 	-- if currently sidestepping an obstacle (pole/corner), walk to the sidestep point first
@@ -2271,7 +2311,7 @@ end)
 -- then votes "retry" (Loop) or disables itself & votes "lobby" (1x).
 ---------------------------------------------------------------------------------------------------
 
-local raidState = { target = nil, orderedAt = 0, walking = false, clearedAt = 0 }
+local raidState = { target = nil, orderedAt = 0, walking = false, clearedAt = 0, lastHp = -1, lastHpAt = 0 }
 
 local function getOfferedRaidSet()
 	local set = {}
@@ -2356,26 +2396,64 @@ task.spawn(function()
 				if #packs > 0 then
 					raidHadMob = true
 					raidState.clearedAt = 0
+					local function isEggPack(info)
+						if not info or type(info.names) ~= "table" then return false end
+						local hasAny = false
+						for n in pairs(info.names) do
+							hasAny = true
+							if not string.find(string.lower(tostring(n)), "egg") then
+								return false
+							end
+						end
+						return hasAny
+					end
+					local packByEnt = {}
+					local hasNonEgg = false
+					for _, info in ipairs(packs) do
+						packByEnt[info.pack] = info
+						if not isEggPack(info) then
+							hasNonEgg = true
+						end
+					end
 					if raidState.target and not packAlive(raidState.target) then
 						raidState.target = nil
+						raidState.lastHp = -1
+					end
+					-- In Ant Hive (Brood), prioritize live mobs over Eggs; switch off an Egg if a live mob spawns
+					if raidState.target and hasNonEgg and isEggPack(packByEnt[raidState.target]) then
+						raidState.target = nil
+						raidState.lastHp = -1
+						pcall(function()
+							if Network.RetreatUnits then Network.RetreatUnits:FireServer() end
+						end)
 					end
 					if not raidState.target then
 						local best, bestDist
 						for _, info in ipairs(packs) do
-							local d = flatDist(info.centroid, root.Position)
-							if not best or d < bestDist then
-								best, bestDist = info, d
+							if (not hasNonEgg) or (not isEggPack(info)) then
+								local d = flatDist(info.centroid, root.Position)
+								if not best or d < bestDist then
+									best, bestDist = info, d
+								end
 							end
 						end
 						if best then
 							raidState.target = best.pack
 							raidState.orderedAt = 0
+							raidState.lastHp = best.hp or -1
+							raidState.lastHpAt = os.clock()
 						end
 					end
 					if raidState.target then
 						local centroid = Packs.activeCentroid(raidState.target)
 						if centroid then
 							local dist = flatDist(centroid, root.Position)
+							local targetInfo = packByEnt[raidState.target]
+							local curHp = targetInfo and targetInfo.hp or -1
+							if curHp ~= raidState.lastHp then
+								raidState.lastHp = curHp
+								raidState.lastHpAt = os.clock()
+							end
 							if isFighting(raidState.target) then
 								if dist > CLOSE_RANGE then
 									raidState.walking = true
@@ -2383,6 +2461,20 @@ task.spawn(function()
 								elseif raidState.walking then
 									Walker.stop()
 									raidState.walking = false
+								end
+								-- Only retreat & re-engage if stuck in "approaching" phase (not "engaged", which would reset formation/InPosition)
+								local okHF, focusInfo = pcall(HostileFocus.resolve)
+								local phase = (okHF and focusInfo) and focusInfo.phase or nil
+								if phase == "approaching" and dist <= ORDER_RANGE and raidState.lastHpAt > 0 and (os.clock() - raidState.lastHpAt) >= 6.0 then
+									raidState.lastHpAt = os.clock()
+									S.raidStatus = string.format("%s: stuck approaching -> re-engaging...", label)
+									pcall(function()
+										if Network.RetreatUnits then Network.RetreatUnits:FireServer() end
+									end)
+									task.wait(0.35)
+									engage(raidState.target)
+									raidState.orderedAt = os.clock()
+									return
 								end
 								S.raidStatus = string.format("%s: fighting (%.0f studs)", label, dist)
 								return
@@ -2462,7 +2554,7 @@ task.spawn(function()
 				end
 
 				local rem = gs:GetAttribute("EnemiesRemaining")
-				if rem == 0 or raidHadMob then
+				if rem == 0 or (rem == nil and raidHadMob) then
 					if raidState.clearedAt == 0 then
 						raidState.clearedAt = os.clock()
 					end
@@ -2617,6 +2709,261 @@ task.spawn(function()
 end)
 
 ---------------------------------------------------------------------------------------------------
+-- Auto Tower: warps to Tower in Champion City, starts Infinite Tower via Tower_Start, climbs
+-- floors automatically (no floor cap), opens any chests if present, and votes Retry or Lobby on end.
+---------------------------------------------------------------------------------------------------
+
+local towerState = { target = nil, orderedAt = 0, walking = false, lastHp = -1, lastHpAt = 0, lastResult = nil }
+
+pcall(function()
+	if Network.Tower_Result then
+		table.insert(connections, Network.Tower_Result.OnClientEvent:Connect(function(res)
+			towerState.lastResult = res
+		end))
+	end
+	if Network.Gamemode_RunReset then
+		table.insert(connections, Network.Gamemode_RunReset.OnClientEvent:Connect(function()
+			towerState.lastResult = nil
+			towerState.target = nil
+			towerState.lastHp = -1
+		end))
+	end
+end)
+
+task.spawn(function()
+	while not stopped do
+		local ok, err = pcall(function()
+			if not S.autoTower then
+				if towerState.walking then
+					Walker.stop()
+					towerState.walking = false
+				end
+				towerState.target = nil
+				towerState.lastHp = -1
+				S.towerStatus = "Off"
+				return
+			end
+			local root, hum = myRoot()
+			if not root or not hum or hum.Health <= 0 then
+				S.towerStatus = "Waiting for the character"
+				return
+			end
+
+			local gs = ReplicatedStorage:FindFirstChild("GamemodeState")
+			if gs and not currentWorld() then
+				local actId = tostring(gs:GetAttribute("ActivityId") or "")
+				local floorNum = tonumber(string.match(actId, "^tower_[^/]+/(%d+)$"))
+				if floorNum then
+					S.towerFloor = floorNum
+				end
+				local floorTag = floorNum and ("Floor " .. tostring(floorNum)) or "Tower"
+
+				-- Check if the Tower run ended (MatchResults Outcome or Tower_Result)
+				local outcome = nil
+				if MatchResultsService and MatchResultsService.Outcome then
+					local okO, ov = pcall(Fusion.peek, MatchResultsService.Outcome)
+					if okO then outcome = ov end
+				end
+				if outcome ~= nil or towerState.lastResult ~= nil then
+					if towerState.walking then
+						Walker.stop()
+						towerState.walking = false
+					end
+					local chest, chestId, chestPos, chestDist = findOpenableChest(root.Position)
+					if chest and chestId and chestPos then
+						if chestDist > 12 then
+							towerState.walking = true
+							Walker.step(chestPos, 10, S.towerMoveType)
+							S.towerStatus = string.format("%s: moving to chest (%.0f studs)", floorTag, chestDist)
+							return
+						end
+						S.towerStatus = floorTag .. ": opening chest..."
+						bossState.openedChests[chestId] = true
+						pcall(function() Network.OpenChest:FireServer(chestId) end)
+						task.wait(1.0)
+						return
+					end
+					if S.towerAutoRetry then
+						S.towerStatus = string.format("%s ended (%s)! Voting Retry...", floorTag, tostring(outcome or "done"))
+						pcall(function()
+							Network.MatchResults_SetVote:FireServer("retry", 1)
+						end)
+					else
+						Settings.autoTower = false
+						saveSettings()
+						S.towerStatus = string.format("%s ended (%s)! Returning (auto-off)...", floorTag, tostring(outcome or "done"))
+						pcall(function()
+							Network.MatchResults_SetVote:FireServer("lobby", 1)
+						end)
+					end
+					task.wait(2.0)
+					return
+				end
+
+				-- Active Tower floor combat
+				local packs = worldPacks()
+				if #packs > 0 then
+					local function isEggPack(info)
+						if not info or type(info.names) ~= "table" then return false end
+						local hasAny = false
+						for n in pairs(info.names) do
+							hasAny = true
+							if not string.find(string.lower(tostring(n)), "egg") then
+								return false
+							end
+						end
+						return hasAny
+					end
+					local packByEnt, hasNonEgg = {}, false
+					for _, info in ipairs(packs) do
+						packByEnt[info.pack] = info
+						if not isEggPack(info) then hasNonEgg = true end
+					end
+					if towerState.target and not packAlive(towerState.target) then
+						towerState.target = nil
+						towerState.lastHp = -1
+					end
+					if towerState.target and hasNonEgg and isEggPack(packByEnt[towerState.target]) then
+						towerState.target = nil
+						towerState.lastHp = -1
+						pcall(function()
+							if Network.RetreatUnits then Network.RetreatUnits:FireServer() end
+						end)
+					end
+					if not towerState.target then
+						local best, bestDist
+						for _, info in ipairs(packs) do
+							if (not hasNonEgg) or (not isEggPack(info)) then
+								local d = flatDist(info.centroid, root.Position)
+								if not best or d < bestDist then
+									best, bestDist = info, d
+								end
+							end
+						end
+						if best then
+							towerState.target = best.pack
+							towerState.orderedAt = 0
+							towerState.lastHp = best.hp or -1
+							towerState.lastHpAt = os.clock()
+						end
+					end
+					if towerState.target then
+						local centroid = Packs.activeCentroid(towerState.target)
+						if centroid then
+							local dist = flatDist(centroid, root.Position)
+							local targetInfo = packByEnt[towerState.target]
+							local curHp = targetInfo and targetInfo.hp or -1
+							if curHp ~= towerState.lastHp then
+								towerState.lastHp = curHp
+								towerState.lastHpAt = os.clock()
+							end
+							if isFighting(towerState.target) then
+								if dist > CLOSE_RANGE then
+									towerState.walking = true
+									Walker.step(centroid, CLOSE_RANGE, S.towerMoveType)
+								elseif towerState.walking then
+									Walker.stop()
+									towerState.walking = false
+								end
+								local okHF, focusInfo = pcall(HostileFocus.resolve)
+								local phase = (okHF and focusInfo) and focusInfo.phase or nil
+								if phase == "approaching" and dist <= ORDER_RANGE and towerState.lastHpAt > 0 and (os.clock() - towerState.lastHpAt) >= 6.0 then
+									towerState.lastHpAt = os.clock()
+									S.towerStatus = floorTag .. ": stuck approaching -> re-engaging..."
+									pcall(function()
+										if Network.RetreatUnits then Network.RetreatUnits:FireServer() end
+									end)
+									task.wait(0.35)
+									engage(towerState.target)
+									towerState.orderedAt = os.clock()
+									return
+								end
+								S.towerStatus = string.format("%s: fighting (%.0f studs)", floorTag, dist)
+								return
+							end
+							if dist <= ORDER_RANGE then
+								local now = os.clock()
+								if now - towerState.orderedAt >= 2.5 then
+									if engage(towerState.target) then
+										towerState.orderedAt = now
+									end
+								end
+							end
+							if dist > CLOSE_RANGE then
+								towerState.walking = true
+								Walker.step(centroid, CLOSE_RANGE, S.towerMoveType)
+								S.towerStatus = string.format("%s: moving (%.0f studs)", floorTag, dist)
+							elseif towerState.walking then
+								Walker.stop()
+								towerState.walking = false
+							end
+						end
+					end
+					return
+				end
+
+				-- Between floors (4s elevator climb)
+				if towerState.walking then
+					Walker.stop()
+					towerState.walking = false
+				end
+				local climbAt = gs:GetAttribute("TowerClimbAt")
+				if type(climbAt) == "number" and (workspace:GetServerTimeNow() - climbAt) < 6 then
+					S.towerStatus = floorTag .. ": climbing to next floor..."
+				else
+					S.towerStatus = floorTag .. ": waiting for next floor..."
+				end
+				return
+			end
+
+			-- In Overworld / City: warp to Tower (Champion City) and call Tower_Start
+			if next(bossState.openedChests) ~= nil then
+				table.clear(bossState.openedChests)
+			end
+			towerState.lastResult = nil
+			if S.towerId ~= "infinite" then
+				S.autoTower = false
+				Settings.autoTower = false
+				saveSettings()
+				S.towerStatus = "Elemental Tower not implemented yet"
+				if showTopBanner then
+					showTopBanner("Tower Unavailable", "Elemental Tower is not implemented yet.")
+				end
+				return
+			end
+			if currentWorld() ~= "champion_city" then
+				S.towerStatus = "Warping to Tower (Champion City)..."
+				if not Fusion.peek(HubWarpService.Busy) then
+					pcall(HubWarpService.Warp, "Tower")
+					local wEnd = os.clock() + 10
+					while not stopped and S.autoTower and os.clock() < wEnd do
+						if currentWorld() == "champion_city" then break end
+						task.wait(0.3)
+					end
+				end
+				task.wait(1.0)
+				return
+			end
+			S.towerStatus = "Starting Infinite Tower..."
+			local okS, started, errMsg = pcall(function()
+				return Network.Tower_Start:InvokeServer(S.towerId)
+			end)
+			if okS and started then
+				S.towerStatus = "Entering Infinite Tower..."
+				task.wait(4.0)
+			else
+				S.towerStatus = "Tower start failed: " .. tostring(errMsg or "rejected")
+				task.wait(3.0)
+			end
+		end)
+		if not ok then
+			S.towerStatus = "Error: " .. tostring(err):sub(1, 80)
+		end
+		task.wait(0.25)
+	end
+end)
+
+---------------------------------------------------------------------------------------------------
 -- UI kit: same REDLINE look as the Player Gang hub (Anime Combat): black/red panel, neon border,
 -- corner brackets, sidebar tabs, [NN] section pills, Gotham fonts and sizes.
 ---------------------------------------------------------------------------------------------------
@@ -2642,7 +2989,7 @@ local T = {
 
 local HttpService = game:GetService("HttpService")
 local CONFIG_FILE = "ACX_hub_config.json"
-Settings = { hideKey = "RightShift", autoQuest = false, questWorld = "pirate", questLine = "All", questMoveType = "Walk", bossFarm = false, bossWorld = "alien", bossMoveType = "Walk", oneShotRun = false, runWorld = "pirate", selectedRun = "pirate_lieutenant", runMoveType = "Walk", magnetDrops = false, magnetRadius = 120, raidOneShot = false, raidLoop = false, raidBase = "marines", raidTier = 0, raidMoveType = "Walk" } -- LeftShift is the game's Sprint
+Settings = { hideKey = "RightShift", autoQuest = false, questWorld = "pirate", questLine = "All", questMoveType = "Walk", bossFarm = false, bossWorld = "alien", bossMoveType = "Walk", oneShotRun = false, runWorld = "pirate", selectedRun = "pirate_lieutenant", runMoveType = "Walk", magnetDrops = false, magnetRadius = 120, raidOneShot = false, raidLoop = false, raidBase = "marines", raidTier = 0, raidMoveType = "Walk", autoTower = false, towerAutoRetry = false, towerId = "infinite", towerMoveType = "Walk", antiAfk = true } -- LeftShift is the game's Sprint
 
 pcall(function()
 	if isfile and isfile(CONFIG_FILE) then
@@ -2664,8 +3011,10 @@ function saveSettings()
 	end)
 end
 
--- Restore Auto Quest, Boss Farm, Raid, or One-Shot Run across place teleports
-if Settings.raidLoop then
+-- Restore Auto Quest, Boss Farm, Raid, Tower, or One-Shot Run across place teleports
+if Settings.autoTower then
+	S.autoTower = true
+elseif Settings.raidLoop then
 	S.raidLoop = true
 elseif Settings.raidOneShot then
 	S.raidOneShot = true
@@ -2676,6 +3025,74 @@ elseif Settings.bossFarm then
 elseif Settings.autoQuest then
 	S.autoQuest = true
 end
+if type(Settings.towerAutoRetry) == "boolean" then
+	S.towerAutoRetry = Settings.towerAutoRetry
+end
+if Settings.towerId == "infinite" then
+	S.towerId = Settings.towerId
+end
+if Settings.towerMoveType == "Walk" or Settings.towerMoveType == "Tween Teleport" then
+	S.towerMoveType = Settings.towerMoveType
+end
+if type(Settings.antiAfk) == "boolean" then
+	S.antiAfk = Settings.antiAfk
+end
+
+-- Anti-AFK (3 layers):
+-- 1) LocalPlayer.Idled -> VirtualUser click (prevents Roblox 20-min idle kick)
+-- 2) Disables ClientAfkService's Idled connection via getconnections (prevents ACX 13-min server rejoin)
+-- 3) Failsafe loop: if AfkSinceAttribute ever becomes set, fires Network.AfkExit:FireServer()
+local disabledAfkConns = {}
+local function applyAntiAfk()
+	if not getconnections then
+		return
+	end
+	if S.antiAfk and not stopped then
+		local okC, conns = pcall(getconnections, LocalPlayer.Idled)
+		if okC and type(conns) == "table" then
+			for _, c in ipairs(conns) do
+				if c.Enabled and c.Function then
+					local okE, env = pcall(getfenv, c.Function)
+					local scr = okE and env and rawget(env, "script")
+					if scr and string.find(scr.Name, "Afk", 1, true) then
+						pcall(function() c:Disable() end)
+						disabledAfkConns[c] = true
+					end
+				end
+			end
+		end
+	else
+		for c in pairs(disabledAfkConns) do
+			pcall(function() c:Enable() end)
+		end
+		table.clear(disabledAfkConns)
+	end
+end
+
+table.insert(connections, LocalPlayer.Idled:Connect(function()
+	if S.antiAfk and not stopped then
+		pcall(function()
+			VirtualUser:CaptureController()
+			VirtualUser:ClickButton2(Vector2.new())
+		end)
+		S.antiAfkBlocked += 1
+	end
+end))
+applyAntiAfk()
+
+task.spawn(function()
+	local afkAttr = OverworldMode and OverworldMode.AfkSinceAttribute or "AfkSince"
+	while not stopped do
+		if S.antiAfk then
+			applyAntiAfk()
+			if LocalPlayer:GetAttribute(afkAttr) ~= nil and Network.AfkExit then
+				pcall(function() Network.AfkExit:FireServer() end)
+				S.antiAfkBlocked += 1
+			end
+		end
+		task.wait(30)
+	end
+end)
 if type(Settings.raidBase) == "string" and Settings.raidBase ~= "" then
 	S.raidBase = Settings.raidBase
 end
@@ -3192,7 +3609,20 @@ local function dropList(page, getHeader, getItems, rebuildKey, closeOnPick)
 		label.Text = getHeader()
 		arrow.Rotation = open and 90 or -90
 	end
+	local rowConns = {}
+	table.insert(connections, {
+		Disconnect = function()
+			for _, rc in ipairs(rowConns) do
+				pcall(rc.Disconnect, rc)
+			end
+			table.clear(rowConns)
+		end,
+	})
 	local function rebuild()
+		for _, rc in ipairs(rowConns) do
+			pcall(rc.Disconnect, rc)
+		end
+		table.clear(rowConns)
 		for _, c in ipairs(listFrame:GetChildren()) do
 			if c:IsA("TextButton") then
 				c:Destroy()
@@ -3242,13 +3672,13 @@ local function dropList(page, getHeader, getItems, rebuildKey, closeOnPick)
 			local function refresh()
 				box.BackgroundColor3 = item.isOn() and T.Accent or T.Off
 			end
-			table.insert(connections, b.MouseEnter:Connect(function()
+			table.insert(rowConns, b.MouseEnter:Connect(function()
 				b.BackgroundTransparency = 0
 			end))
-			table.insert(connections, b.MouseLeave:Connect(function()
+			table.insert(rowConns, b.MouseLeave:Connect(function()
 				b.BackgroundTransparency = 1
 			end))
-			table.insert(connections, b.MouseButton1Click:Connect(function()
+			table.insert(rowConns, b.MouseButton1Click:Connect(function()
 				item.onClick()
 				for _, f in ipairs(rowRefreshers) do
 					f()
@@ -3977,9 +4407,11 @@ end, function(v)
 		S.bossFarm = false
 		S.autoQuest = false
 		S.oneShotRun = false
+		S.autoTower = false
 		Settings.bossFarm = false
 		Settings.autoQuest = false
 		Settings.oneShotRun = false
+		Settings.autoTower = false
 		pcall(Walker.stop)
 	end
 	saveSettings()
@@ -3997,9 +4429,11 @@ end, function(v)
 		S.bossFarm = false
 		S.autoQuest = false
 		S.oneShotRun = false
+		S.autoTower = false
 		Settings.bossFarm = false
 		Settings.autoQuest = false
 		Settings.oneShotRun = false
+		Settings.autoTower = false
 		pcall(Walker.stop)
 	end
 	saveSettings()
@@ -4123,6 +4557,102 @@ end, nil, true)
 
 info(modesPage, function()
 	return string.format("RAID :: %s  |  clears %d", S.raidStatus, S.raidClears)
+end)
+
+section(modesPage, "Auto Tower")
+toggle(modesPage, "Auto Tower (climb automatically)", function()
+	return S.autoTower
+end, function(v)
+	S.autoTower = v
+	Settings.autoTower = v
+	if v then
+		S.raidOneShot = false
+		S.raidLoop = false
+		S.autoFarm = false
+		S.farmRadius = false
+		S.bossFarm = false
+		S.autoQuest = false
+		S.oneShotRun = false
+		Settings.raidOneShot = false
+		Settings.raidLoop = false
+		Settings.bossFarm = false
+		Settings.autoQuest = false
+		Settings.oneShotRun = false
+		pcall(Walker.stop)
+	end
+	saveSettings()
+end)
+toggle(modesPage, "Auto Retry on Defeat", function()
+	return S.towerAutoRetry
+end, function(v)
+	S.towerAutoRetry = v
+	Settings.towerAutoRetry = v
+	saveSettings()
+end)
+
+local TOWER_LIST = {
+	{ id = "infinite", label = "Infinite Tower", implemented = true },
+	{ id = "elemental", label = "Elemental Tower", implemented = false },
+}
+dropList(modesPage, function()
+	local name = S.towerId == "elemental" and "Elemental Tower" or "Infinite Tower"
+	return 'Select Tower: <font color="#FF2A3D">' .. name .. "</font>"
+end, function()
+	local stats = Fusion.peek(DataService.Fusion.Stats) or {}
+	local bestF = tonumber(stats.HighestTowerFloor) or 0
+	local items = {}
+	for _, tw in ipairs(TOWER_LIST) do
+		local avail = tw.implemented == true
+		table.insert(items, {
+			text = avail and tw.label or ('<font color="#6E6A6E">' .. tw.label .. "</font>"),
+			right = avail and ("Best: F" .. tostring(bestF)) or "(soon)",
+			isOn = function()
+				return avail and S.towerId == tw.id
+			end,
+			onClick = function()
+				if not avail then
+					if showTopBanner then
+						showTopBanner("Elemental Tower", "Elemental Tower is not implemented yet.")
+					end
+					return
+				end
+				S.towerId = tw.id
+				Settings.towerId = tw.id
+				saveSettings()
+			end,
+		})
+	end
+	return items
+end, function()
+	local stats = Fusion.peek(DataService.Fusion.Stats) or {}
+	return tostring(S.towerId) .. ":" .. tostring(stats.HighestTowerFloor or 0)
+end, true)
+
+dropList(modesPage, function()
+	return 'Tower Move Type: <font color="#FF2A3D">' .. S.towerMoveType .. "</font>"
+end, function()
+	local items = {}
+	for _, m in ipairs({ "Walk", "Tween Teleport" }) do
+		table.insert(items, {
+			text = m,
+			right = m == "Tween Teleport" and "~50 studs/s, ground" or "Path + Dash",
+			isOn = function()
+				return S.towerMoveType == m
+			end,
+			onClick = function()
+				S.towerMoveType = m
+				Settings.towerMoveType = m
+				saveSettings()
+			end,
+		})
+	end
+	return items
+end, nil, true)
+
+info(modesPage, function()
+	local stats = Fusion.peek(DataService.Fusion.Stats) or {}
+	local bestF = tonumber(stats.HighestTowerFloor) or 0
+	return string.format("TOWER :: %s  |  best floor %d", S.towerStatus, bestF)
 end)
 
 -- Auto Currency
@@ -4901,6 +5431,21 @@ info(miscPage, function()
 	return string.format("MAGNET :: %s  |  active radius: %d studs", S.magnetDrops and "ON" or "Off", cur)
 end)
 
+section(miscPage, "Anti AFK")
+toggle(miscPage, "Anti AFK (block Roblox kick & ACX auto-rejoin)", function()
+	return S.antiAfk
+end, function(v)
+	S.antiAfk = v
+	Settings.antiAfk = v
+	applyAntiAfk()
+	saveSettings()
+end)
+info(miscPage, function()
+	local n = 0
+	for _ in pairs(disabledAfkConns) do n += 1 end
+	return string.format("ANTI-AFK :: %s  |  game AFK hooks blocked: %d  |  kicks prevented: %d", S.antiAfk and "ON" or "Off", n, S.antiAfkBlocked)
+end)
+
 -- Config
 local configPage = newPage("Config", 6)
 section(configPage, "Interface")
@@ -4968,7 +5513,10 @@ function api.Destroy()
 	S.autoStatReroll = false
 	S.raidOneShot = false
 	S.raidLoop = false
+	S.autoTower = false
 	S.magnetDrops = false
+	S.antiAfk = false
+	pcall(applyAntiAfk)
 	pcall(applyMagnet)
 	pcall(Walker.stop)
 	pcall(clearQuestVisuals)

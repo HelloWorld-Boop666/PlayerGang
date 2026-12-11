@@ -5927,7 +5927,7 @@ end
 ------------------------------------------------------------------------------
 local CONFIG_FILE = "ephs_hub_config.json"
 local SAVE_KEYS = { "farm", "moveMode", "tweenSpeedIndex", "targetMode", "autoCollect", "prioritizeEnchanted", "autoStar", "starAttack",
-	"starMulti", "starIntervalIndex", "antiAfk", "autoTrial", "trialTarget", "trialMoveMode", "trialLeaveRoom", "autoQuest", "questMoveMode", "shadowBoost",
+	"starMulti", "starIntervalIndex", "antiAfk", "afkRenderOff", "autoTrial", "trialTarget", "trialMoveMode", "trialLeaveRoom", "autoQuest", "questMoveMode", "shadowBoost",
 	"autoPassive", "passiveShadow", "passiveTargets", "passiveMoveMode", "modeOrder", "starWorld", "teams", "modeTeams", "incubatorMoveMode", "passiveTeam", "mobVariants",
 	"potionPity", "potionPityAt", "potionPityItem", "potionPityTier", "walkSpeedOn", "walkSpeed",
 	"autoClaimAch", "autoSpinWheel", "autoMerchant", "merchantItem" }
@@ -6009,6 +6009,14 @@ do
 	end
 	if wantFarm then
 		setFarm(true)
+	end
+	if S.afkRenderOff then
+		pcall(function()
+			RunService:Set3dRenderingEnabled(false)
+		end)
+		if setfpscap then
+			pcall(setfpscap, 30)
+		end
 	end
 	-- keep every mode in the priority list even if an older config saved fewer
 	if type(S.modeOrder) ~= "table" then

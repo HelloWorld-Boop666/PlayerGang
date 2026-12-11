@@ -3181,7 +3181,7 @@ local T = {
 
 local HttpService = game:GetService("HttpService")
 local CONFIG_FILE = "ACX_hub_config.json"
-Settings = { hideKey = "RightShift", autoQuest = false, questWorld = "pirate", questLine = "All", questMoveType = "Walk", bossFarm = false, bossOneShot = false, bossWorld = "alien", bossMoveType = "Walk", oneShotRun = false, runWorld = "pirate", selectedRun = "pirate_lieutenant", runMoveType = "Walk", magnetDrops = false, magnetRadius = 120, raidOneShot = false, raidLoop = false, raidBase = "marines", raidTier = 0, raidMoveType = "Walk", autoTower = false, towerAutoRetry = false, towerId = "infinite", towerMoveType = "Walk", antiAfk = true, savedTeams = {}, modeTeams = { farm = "Current", boss = "Current", raid = "Current", tower = "Current" } } -- LeftShift is the game's Sprint
+Settings = { hideKey = "RightShift", autoQuest = false, questWorld = "pirate", questLine = "All", questMoveType = "Walk", bossFarm = false, bossOneShot = false, bossWorld = "alien", bossMoveType = "Walk", oneShotRun = false, runWorld = "pirate", selectedRun = "pirate_lieutenant", runMoveType = "Walk", magnetDrops = false, magnetRadius = 120, raidOneShot = false, raidLoop = false, raidBase = "marines", raidTier = 0, raidMoveType = "Walk", autoTower = false, towerAutoRetry = false, towerId = "infinite", towerMoveType = "Walk", antiAfk = true, afkRenderOff = false, savedTeams = {}, modeTeams = { farm = "Current", boss = "Current", raid = "Current", tower = "Current" } } -- LeftShift is the game's Sprint
 
 pcall(function()
 	if isfile and isfile(CONFIG_FILE) then
@@ -3230,6 +3230,17 @@ if Settings.towerMoveType == "Walk" or Settings.towerMoveType == "Tween Teleport
 end
 if type(Settings.antiAfk) == "boolean" then
 	S.antiAfk = Settings.antiAfk
+end
+if type(Settings.afkRenderOff) == "boolean" then
+	S.afkRenderOff = Settings.afkRenderOff
+end
+if S.afkRenderOff then
+	pcall(function()
+		RunService:Set3dRenderingEnabled(false)
+	end)
+	if setfpscap then
+		pcall(setfpscap, 30)
+	end
 end
 if type(Settings.savedTeams) == "table" then
 	S.savedTeams = Settings.savedTeams
@@ -5772,6 +5783,8 @@ toggle(miscPage, "AFK Mode (3D Render Off + 30 FPS)", function()
 	return S.afkRenderOff
 end, function(v)
 	S.afkRenderOff = v
+	Settings.afkRenderOff = v
+	saveSettings()
 	pcall(function()
 		RunService:Set3dRenderingEnabled(not v)
 	end)

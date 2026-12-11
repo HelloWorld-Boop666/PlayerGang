@@ -4381,6 +4381,13 @@ local RUNS_BY_WORLD = {
 		{ id = "pirate_deeper_dig", label = "Deeper Dig" },
 	},
 	city = {
+		{ id = "city_drill_chant", label = "Lesson: The Chant" },
+		{ id = "city_drill_wall", label = "Lesson: The Wall" },
+		{ id = "city_nest", label = "Lesson: The Nest" },
+		{ id = "city_exam", label = "The Exam" },
+		{ id = "city_quiet_veil", label = "The Quiet Veil" },
+		{ id = "city_deep_veil", label = "The Deep Veil" },
+		{ id = "city_veil_chase", label = "The Chase" },
 		{ id = "Raids", label = "Warp to Raids (Champion City)" },
 	},
 }
@@ -4392,7 +4399,7 @@ end, function()
 		{ id = "alien", right = "World 1" },
 		{ id = "pirate", right = "World 2" },
 		{ id = "ninja", right = "World 3" },
-		{ id = "city", right = "Champion City / Raids" },
+		{ id = "city", right = "World 4 (Curse City)" },
 	}
 	local items = {}
 	for _, w in ipairs(worlds) do

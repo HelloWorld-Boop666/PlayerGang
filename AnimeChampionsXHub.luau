@@ -272,20 +272,20 @@ local function ensureModeTeamEquipped(modeKey)
 	task.wait(0.35)
 end
 
-local function minChampionDist(rootPos)
-	local best = math.huge
+local function maxChampionDist(rootPos)
+	local worst = 0
 	for pack in World:query(Comp.Pack) do
 		if Packs.isPlayerSide(pack) then
 			for _, m in ipairs(Packs.members(pack)) do
 				local p = World:get(m, Comp.Position)
 				if p then
 					local d = flatDist(p, rootPos)
-					if d < best then best = d end
+					if d > worst then worst = d end
 				end
 			end
 		end
 	end
-	return best
+	return worst
 end
 
 local function snapTeamIfLagging(modeKey, target, rootPos)
@@ -293,14 +293,14 @@ local function snapTeamIfLagging(modeKey, target, rootPos)
 		return false
 	end
 	local now = os.clock()
-	if snapMeta.target == target or (now - snapMeta.at) < 3.0 then
+	if snapMeta.target == target or (now - snapMeta.at) < 2.0 then
 		return false
 	end
 	if LocalPlayer:GetAttribute("OverworldCombatState") == "in" then
 		return false
 	end
-	local cDist = minChampionDist(rootPos)
-	if cDist < 20 or cDist == math.huge then
+	local cDist = maxChampionDist(rootPos)
+	if cDist <= 16 then
 		return false
 	end
 	local uids = resolveModeTeamUids(modeKey)
@@ -1179,19 +1179,28 @@ task.spawn(function()
 			end
 
 			if dist <= ORDER_RANGE then
-				if dist <= CLOSE_RANGE + 8 and snapTeamIfLagging("farm", farm.target, root.Position) then
-					engage(farm.target)
-					farm.orderedAt = os.clock()
-				elseif now - farm.orderedAt >= 2.5 then
+				-- When Fast Snap Team is ON and we are still far from the mob (> 22 studs) with lagging champions,
+				-- wait until arrival before engaging so OverworldCombatState stays "out" and SetEquippedChampions can snap them right around us!
+				local waitToSnap = S.fastSnapTeam and dist > CLOSE_RANGE + 8 and maxChampionDist(root.Position) > 16
+				if dist <= CLOSE_RANGE + 8 then
+					if farm.walking then
+						Walker.stop()
+						farm.walking = false
+					end
+					if snapTeamIfLagging("farm", farm.target, root.Position) then
+						engage(farm.target)
+						farm.orderedAt = os.clock()
+					elseif now - farm.orderedAt >= 2.0 then
+						if engage(farm.target) then
+							farm.orderedAt = now
+						end
+					end
+				elseif not waitToSnap and now - farm.orderedAt >= 2.5 then
 					if engage(farm.target) then
 						farm.orderedAt = now
 					end
 				end
-				if farm.walking and dist <= CLOSE_RANGE then
-					Walker.stop()
-					farm.walking = false
-				end
-				S.farmStatus = string.format("Attacking %s (%.0f studs)", farm.label, dist)
+				S.farmStatus = string.format(waitToSnap and "Moving to %s (%.0f studs)" or "Attacking %s (%.0f studs)", farm.label, dist)
 			end
 			if dist > CLOSE_RANGE then
 				farm.walking = true

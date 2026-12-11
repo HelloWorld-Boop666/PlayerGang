@@ -2658,6 +2658,7 @@ local finishing = nil -- target being finished with the switch team (HP% mode)
 local rewardHold = nil -- { team, at, coins }
 local deathSwap = nil -- { team, at }: on-death mode, drops wait for the switch team
 local pendingDrops = {}
+local dropOrigins = {} -- [dropId] = info from Drops/Create (so gateCollect knows the exact mob tier/HP)
 
 -- Farm / Quest only: cfg.switchTiers limits the switch team to some mob categories (the enemy's
 -- "Difficult" attribute: Easy .. Impossible, Mini Boss, Boss). Empty = every category.
@@ -2715,8 +2716,17 @@ local function dropTier(info)
 	return lastTier, lastMaxHp
 end
 
+function Teams.recordDrop(id, info)
+	if type(id) == "string" and info ~= nil then
+		dropOrigins[id] = info
+	end
+end
+
 -- called by the drop collector; true = this module collects the drop itself (after the swap)
 function Teams.onDrop(id, info)
+	if info == nil and type(id) == "string" then
+		info = dropOrigins[id]
+	end
 	local mode = activeTeamMode()
 	local cfg = mode and S.modeTeams[mode]
 	local at = cfg and switchAt(cfg) or 100
@@ -2760,9 +2770,16 @@ end
 local function flushDrops()
 	for _, id in ipairs(pendingDrops) do
 		Bridge:FireServer("General", "Drops", "Collect", id)
+		dropOrigins[id] = nil
 		S.collected += 1
 	end
 	table.clear(pendingDrops)
+	-- keep dropOrigins bounded so it never leaks memory over long sessions
+	local n = 0
+	for _ in pairs(dropOrigins) do n += 1 end
+	if n > 200 then
+		table.clear(dropOrigins)
+	end
 end
 
 task.spawn(function()
@@ -2858,22 +2875,48 @@ getgenv().EPHS_CollectGate = function(remote, id)
 	return remote == Bridge and type(id) == "string" and Teams.gateCollect(id)
 end
 
+-- Wrap Core.Bridge.FireServer directly too (Core.Bridge is a Lua table wrapper used by Drops script,
+-- so __namecall on the raw RemoteEvent may not see the unbatched arguments before Drops collects!)
+if type(Core.Bridge) == "table" and type(Core.Bridge.FireServer) == "function" then
+	local origBridgeFire = genv.EPHS_OrigCoreBridgeFire or Core.Bridge.FireServer
+	genv.EPHS_OrigCoreBridgeFire = origBridgeFire
+	Core.Bridge.FireServer = function(self, a, b, c, d, ...)
+		if not stopped and a == "General" and b == "Drops" and c == "Collect" and type(d) == "string" then
+			local ok, held = pcall(Teams.gateCollect, d)
+			if ok and held then
+				return nil
+			end
+		end
+		return origBridgeFire(self, a, b, c, d, ...)
+	end
+	table.insert(connections, {
+		Disconnect = function()
+			if Core.Bridge.FireServer ~= origBridgeFire then
+				Core.Bridge.FireServer = origBridgeFire
+			end
+		end,
+	})
+end
+
 ------------------------------------------------------------------------------
 -- Drops / Stars / Anti-AFK
 ------------------------------------------------------------------------------
 
 -- Inbound: Bridge.OnClientEvent("General", "Drops", "Create", id, { Type, Amount, Origin })
 table.insert(connections, Bridge.OnClientEvent:Connect(function(category, module, action, id, info)
-	if (S.autoCollect or (S.autoStar and S.starAttack) or S.modeOverride) and category == "General" and module == "Drops" and action == "Create" and type(id) == "string" then
-		if Teams.onDrop(id, info) then
-			return -- on-death team swap: collected right after the switch team is equipped
-		end
-		task.delay(0.15, function()
-			if (S.autoCollect or (S.autoStar and S.starAttack) or S.modeOverride) and not stopped then
-				Bridge:FireServer("General", "Drops", "Collect", id)
-				S.collected += 1
+	if category == "General" and module == "Drops" and action == "Create" and type(id) == "string" then
+		Teams.recordDrop(id, info)
+		if S.autoCollect or (S.autoStar and S.starAttack) or S.modeOverride then
+			if Teams.onDrop(id, info) then
+				return -- on-death / HP% team swap: collected right after the switch team is equipped
 			end
-		end)
+			task.delay(0.15, function()
+				if (S.autoCollect or (S.autoStar and S.starAttack) or S.modeOverride) and not stopped then
+					Bridge:FireServer("General", "Drops", "Collect", id)
+					S.collected += 1
+				end
+			end)
+		end
 	end
 end))
 

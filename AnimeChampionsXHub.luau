@@ -191,7 +191,6 @@ local S = {
 	antiAfk = true,
 	antiAfkBlocked = 0,
 
-	fastSnapTeam = true,
 	savedTeams = {}, -- ["Team 1"] = { uid1, uid2, ... }
 	modeTeams = { farm = "Current", boss = "Current", raid = "Current", tower = "Current" },
 
@@ -220,7 +219,6 @@ local function applyMagnet()
 end
 
 local TEAM_SLOTS = { "Team 1", "Team 2", "Team 3", "Team 4" }
-local snapMeta = { at = 0, target = nil }
 
 local function resolveModeTeamUids(modeKey)
 	local champs = Fusion.peek(DataService.Fusion.Champions) or {}
@@ -270,65 +268,6 @@ local function ensureModeTeamEquipped(modeKey)
 		Network.SetEquippedChampions:FireServer(uids)
 	end)
 	task.wait(0.35)
-end
-
-local function maxChampionDist(rootPos)
-	local worst = 0
-	for pack in World:query(Comp.Pack) do
-		if Packs.isPlayerSide(pack) then
-			for _, m in ipairs(Packs.members(pack)) do
-				local p = World:get(m, Comp.Position)
-				if p then
-					local dx, dz = p.X - rootPos.X, p.Z - rootPos.Z
-					local d = math.sqrt(dx * dx + dz * dz)
-					if d > worst then worst = d end
-				end
-			end
-		end
-	end
-	return worst
-end
-
-local function snapTeamIfLagging(modeKey, target, rootPos)
-	if not S.fastSnapTeam then
-		return false
-	end
-	local now = os.clock()
-	if snapMeta.target == target or (now - snapMeta.at) < 1.0 then
-		return false
-	end
-	if LocalPlayer:GetAttribute("OverworldCombatState") == "in" then
-		return false
-	end
-	local cDist = maxChampionDist(rootPos)
-	if cDist <= 16 then
-		return false
-	end
-	local uids = resolveModeTeamUids(modeKey)
-	if #uids == 0 then
-		return false
-	end
-	snapMeta.at = now
-	snapMeta.target = target
-	pcall(function()
-		Network.SetEquippedChampions:FireServer({})
-	end)
-	local t0 = os.clock()
-	while not stopped and os.clock() - t0 < 0.6 do
-		local eq = Fusion.peek(DataService.Fusion.EquippedChampions) or {}
-		if #eq == 0 then break end
-		task.wait(0.03)
-	end
-	pcall(function()
-		Network.SetEquippedChampions:FireServer(uids)
-	end)
-	local t1 = os.clock()
-	while not stopped and os.clock() - t1 < 0.6 do
-		local eq = Fusion.peek(DataService.Fusion.EquippedChampions) or {}
-		if #eq > 0 then break end
-		task.wait(0.03)
-	end
-	return true
 end
 
 local function equippedUids()
@@ -1165,43 +1104,21 @@ task.spawn(function()
 					Walker.stop()
 					farm.walking = false
 				end
-				-- If we arrived next to the mob but champions are still trailing behind (not yet engaged), snap team!
-				if dist <= CLOSE_RANGE + 8 then
-					local okHF, focusInfo = pcall(HostileFocus.resolve)
-					if okHF and focusInfo and focusInfo.phase ~= "engaged" then
-						if snapTeamIfLagging("farm", farm.target, root.Position) then
-							engage(farm.target)
-							farm.orderedAt = os.clock()
-						end
-					end
-				end
 				S.farmStatus = string.format("Fighting %s (%.0f studs)", farm.label, dist)
 				return
 			end
 
 			if dist <= ORDER_RANGE then
-				-- When Fast Snap Team is ON and we are still far from the mob (> 22 studs) with lagging champions,
-				-- wait until arrival before engaging so OverworldCombatState stays "out" and SetEquippedChampions can snap them right around us!
-				local waitToSnap = S.fastSnapTeam and dist > CLOSE_RANGE + 8 and maxChampionDist(root.Position) > 16
-				if dist <= CLOSE_RANGE + 8 then
-					if farm.walking then
-						Walker.stop()
-						farm.walking = false
-					end
-					if snapTeamIfLagging("farm", farm.target, root.Position) then
-						engage(farm.target)
-						farm.orderedAt = os.clock()
-					elseif now - farm.orderedAt >= 0.8 then
-						if engage(farm.target) then
-							farm.orderedAt = now
-						end
-					end
-				elseif not waitToSnap and now - farm.orderedAt >= 0.8 then
+				if now - farm.orderedAt >= 0.8 then
 					if engage(farm.target) then
 						farm.orderedAt = now
 					end
 				end
-				S.farmStatus = string.format(waitToSnap and "Moving to %s (%.0f studs)" or "Attacking %s (%.0f studs)", farm.label, dist)
+				if farm.walking and dist <= CLOSE_RANGE then
+					Walker.stop()
+					farm.walking = false
+				end
+				S.farmStatus = string.format("Attacking %s (%.0f studs)", farm.label, dist)
 			end
 			if dist > CLOSE_RANGE then
 				farm.walking = true
@@ -3263,7 +3180,7 @@ local T = {
 
 local HttpService = game:GetService("HttpService")
 local CONFIG_FILE = "ACX_hub_config.json"
-Settings = { hideKey = "RightShift", autoQuest = false, questWorld = "pirate", questLine = "All", questMoveType = "Walk", bossFarm = false, bossOneShot = false, bossWorld = "alien", bossMoveType = "Walk", oneShotRun = false, runWorld = "pirate", selectedRun = "pirate_lieutenant", runMoveType = "Walk", magnetDrops = false, magnetRadius = 120, raidOneShot = false, raidLoop = false, raidBase = "marines", raidTier = 0, raidMoveType = "Walk", autoTower = false, towerAutoRetry = false, towerId = "infinite", towerMoveType = "Walk", antiAfk = true, fastSnapTeam = true, savedTeams = {}, modeTeams = { farm = "Current", boss = "Current", raid = "Current", tower = "Current" } } -- LeftShift is the game's Sprint
+Settings = { hideKey = "RightShift", autoQuest = false, questWorld = "pirate", questLine = "All", questMoveType = "Walk", bossFarm = false, bossOneShot = false, bossWorld = "alien", bossMoveType = "Walk", oneShotRun = false, runWorld = "pirate", selectedRun = "pirate_lieutenant", runMoveType = "Walk", magnetDrops = false, magnetRadius = 120, raidOneShot = false, raidLoop = false, raidBase = "marines", raidTier = 0, raidMoveType = "Walk", autoTower = false, towerAutoRetry = false, towerId = "infinite", towerMoveType = "Walk", antiAfk = true, savedTeams = {}, modeTeams = { farm = "Current", boss = "Current", raid = "Current", tower = "Current" } } -- LeftShift is the game's Sprint
 
 pcall(function()
 	if isfile and isfile(CONFIG_FILE) then
@@ -3312,9 +3229,6 @@ if Settings.towerMoveType == "Walk" or Settings.towerMoveType == "Tween Teleport
 end
 if type(Settings.antiAfk) == "boolean" then
 	S.antiAfk = Settings.antiAfk
-end
-if type(Settings.fastSnapTeam) == "boolean" then
-	S.fastSnapTeam = Settings.fastSnapTeam
 end
 if type(Settings.savedTeams) == "table" then
 	S.savedTeams = Settings.savedTeams
@@ -4215,13 +4129,6 @@ end, function(v)
 	end
 end)
 modeTeamDropdown(farmPage, "Team Farm", "farm")
-toggle(farmPage, "Fast Snap Team (unequip/equip on arrival)", function()
-	return S.fastSnapTeam
-end, function(v)
-	S.fastSnapTeam = v
-	Settings.fastSnapTeam = v
-	saveSettings()
-end)
 
 -- Select Type (movement)
 dropList(farmPage, function()

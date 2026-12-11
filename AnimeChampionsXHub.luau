@@ -4044,36 +4044,30 @@ end, function(v)
 	end
 	saveSettings()
 end)
-actionButton(farmPage, function()
-	if S.bossOneShot then
-		return '<font color="#FF2A3D">▶ Running Boss 1x (' .. tostring(S.bossWorld) .. ") — click to cancel</font>"
-	end
-	return 'Kill Boss Once (<font color="#FF2A3D">' .. tostring(S.bossWorld) .. "</font>)"
-end, function()
-	if S.bossOneShot then
-		S.bossOneShot = false
-		Settings.bossOneShot = false
+toggle(farmPage, "Kill Boss Once (1x, auto-off)", function()
+	return S.bossOneShot
+end, function(v)
+	S.bossOneShot = v
+	Settings.bossOneShot = v
+	if v then
+		S.bossFarm = false
+		S.autoFarm = false
+		S.farmRadius = false
+		S.autoQuest = false
+		S.oneShotRun = false
+		S.raidOneShot = false
+		S.raidLoop = false
+		S.autoTower = false
+		Settings.bossFarm = false
+		Settings.autoQuest = false
+		Settings.oneShotRun = false
+		Settings.raidOneShot = false
+		Settings.raidLoop = false
+		Settings.autoTower = false
 		pcall(Walker.stop)
-		saveSettings()
-		return
+	else
+		pcall(Walker.stop)
 	end
-	S.bossOneShot = true
-	Settings.bossOneShot = true
-	S.bossFarm = false
-	S.autoFarm = false
-	S.farmRadius = false
-	S.autoQuest = false
-	S.oneShotRun = false
-	S.raidOneShot = false
-	S.raidLoop = false
-	S.autoTower = false
-	Settings.bossFarm = false
-	Settings.autoQuest = false
-	Settings.oneShotRun = false
-	Settings.raidOneShot = false
-	Settings.raidLoop = false
-	Settings.autoTower = false
-	pcall(Walker.stop)
 	saveSettings()
 end)
 dropList(farmPage, function()

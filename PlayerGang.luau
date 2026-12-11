@@ -2665,6 +2665,32 @@ local dropOrigins = {} -- [dropId] = info from Drops/Create (so gateCollect know
 local TIER_MODES = { Farm = true, Quest = true }
 local lastTier = nil -- category of the latest live target (fallback when a drop has no origin)
 local lastMaxHp = 0 -- MaxHealth of the latest live target (fallback for Trial HP threshold)
+local lastTargetInst = nil
+local recentDead = {} -- { { pos = Vector3, tier = string, maxHp = number, at = number }, ... }
+local function recordDead(e)
+	if typeof(e) == "Instance" and e:IsA("BasePart") then
+		local maxHp = tonumber(e:GetAttribute("MaxHealth")) or tonumber(e:GetAttribute("Health")) or 0
+		local tier = e:GetAttribute("Difficult")
+		if tier or maxHp > 0 then
+			local now = os.clock()
+			table.insert(recentDead, { pos = e.Position, tier = tier, maxHp = maxHp, at = now })
+			while #recentDead > 24 do
+				table.remove(recentDead, 1)
+			end
+		end
+	end
+end
+do
+	local srv = workspace:FindFirstChild("Server")
+	local enemiesRoot = srv and srv:FindFirstChild("Enemies")
+	if enemiesRoot then
+		table.insert(connections, enemiesRoot.DescendantRemoving:Connect(function(inst)
+			if inst:IsA("BasePart") and (inst:GetAttribute("MaxHealth") or inst:GetAttribute("Difficult")) then
+				recordDead(inst)
+			end
+		end))
+	end
+end
 local function tierAllowed(cfg, mode, tier, maxHp)
 	if mode == "Trial" and cfg then
 		-- "Switch when Max HP >" takes priority over "Switch only on Boss" if both are enabled
@@ -2692,24 +2718,43 @@ local function targetTier()
 	end
 	return nil, 0
 end
--- category + MaxHealth of the mob that dropped: nearest enemy part to the drop's Origin, else the last target
+-- category + MaxHealth of the mob that dropped:
+-- 1) nearest DEAD enemy part still in folder within 25 studs of Origin (never match a live bystander mob!)
+-- 2) nearest recently-dead enemy (captured via DescendantRemoving / death transition) within 25 studs
+-- 3) fallback to lastTier / lastMaxHp
 local function dropTier(info)
 	local origin = type(info) == "table" and info.Origin
 	local pos = typeof(origin) == "Vector3" and origin or typeof(origin) == "CFrame" and origin.Position or nil
-	local folder = pos and getEnemiesFolder()
-	if folder then
+	local now = os.clock()
+	if pos then
 		local best, bestHp, bestD = nil, 0, 25
-		for _, e in ipairs(folder:GetChildren()) do
-			if e:IsA("BasePart") and e:GetAttribute("Difficult") then
-				local d = (e.Position - pos).Magnitude
+		local folder = getEnemiesFolder()
+		if folder then
+			for _, e in ipairs(folder:GetChildren()) do
+				if e:IsA("BasePart") and isDead(e) and (e:GetAttribute("Difficult") or e:GetAttribute("MaxHealth")) then
+					local d = (e.Position - pos).Magnitude
+					if d < bestD then
+						best = e:GetAttribute("Difficult")
+						bestHp = tonumber(e:GetAttribute("MaxHealth")) or tonumber(e:GetAttribute("Health")) or 0
+						bestD = d
+					end
+				end
+			end
+		end
+		for i = #recentDead, 1, -1 do
+			local rec = recentDead[i]
+			if now - rec.at > 4 then
+				table.remove(recentDead, i)
+			else
+				local d = (rec.pos - pos).Magnitude
 				if d < bestD then
-					best = e:GetAttribute("Difficult")
-					bestHp = tonumber(e:GetAttribute("MaxHealth")) or tonumber(e:GetAttribute("Health")) or 0
+					best = rec.tier
+					bestHp = rec.maxHp
 					bestD = d
 				end
 			end
 		end
-		if best then
+		if best or bestHp > 0 then
 			return best, bestHp
 		end
 	end
@@ -2809,6 +2854,12 @@ task.spawn(function()
 				lastMaxHp = maxHp
 			end
 			local curTarget = activeCombatTarget()
+			if lastTargetInst and lastTargetInst ~= curTarget and (not lastTargetInst.Parent or isDead(lastTargetInst)) then
+				recordDead(lastTargetInst)
+			end
+			if curTarget then
+				lastTargetInst = curTarget
+			end
 			if cfg.switch and at > 0 and at < 100 and pct and pct <= at and tierAllowed(cfg, mode, tier, maxHp) then
 				wantName = cfg.switch
 				finishing = curTarget

@@ -3578,6 +3578,11 @@ toggle(farmPage, "Auto Farm (move + attack)", function()
 end, function(v)
 	SNAPSHOT_KEYS.set("farm", v, setFarm)
 end)
+selector(farmPage, "Farm movement", { "Walk", "Tween Teleport" }, function()
+	return S.moveMode == "Tween" and "Tween Teleport" or "Walk"
+end, function(v)
+	S.moveMode = (v == "Tween Teleport") and "Tween" or "Walk"
+end)
 
 -- Mobs: button that opens a picker overlay for the current world
 local mobsPicker -- built below, after the button

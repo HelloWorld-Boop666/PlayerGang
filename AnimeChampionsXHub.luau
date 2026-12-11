@@ -146,7 +146,7 @@ local S = {
 
 	autoStar = false,
 	starBanner = "alien",
-	starCount = 10,
+	starCount = 0, -- 0 = Max (auto: uses current unlocked max pulls)
 	starDelay = 3,
 	starAutoWarp = true,
 	starStatus = "Off",
@@ -400,7 +400,8 @@ task.spawn(function()
 			Fusion.peek(DataService.Fusion.ExtraPulls)
 		)
 		local affordable = BannerRules.affordablePulls(cfg, balance, ownsVip, extraPulls, liveMult)
-		local count = math.min(math.max(1, math.floor(S.starCount)), affordable)
+		local wanted = (S.starCount and S.starCount > 0) and math.floor(S.starCount) or affordable
+		local count = math.min(math.max(1, wanted), affordable)
 		if count < 1 then
 			S.starStatus = "Not enough " .. tostring(currency)
 			waitStarSlice(2)
@@ -3182,7 +3183,7 @@ local T = {
 
 local HttpService = game:GetService("HttpService")
 local CONFIG_FILE = "ACX_hub_config.json"
-Settings = { hideKey = "RightShift", autoQuest = false, questWorld = "pirate", questLine = "All", questMoveType = "Walk", bossFarm = false, bossOneShot = false, bossWorld = "alien", bossMoveType = "Walk", oneShotRun = false, runWorld = "pirate", selectedRun = "pirate_lieutenant", runMoveType = "Walk", magnetDrops = false, magnetRadius = 120, raidOneShot = false, raidLoop = false, raidBase = "marines", raidTier = 0, raidMoveType = "Walk", autoTower = false, towerAutoRetry = false, towerId = "infinite", towerMoveType = "Walk", antiAfk = true, afkRenderOff = false, fpsCap = "Unlimited", savedTeams = {}, modeTeams = { farm = "Current", boss = "Current", raid = "Current", tower = "Current" } } -- LeftShift is the game's Sprint
+Settings = { hideKey = "RightShift", autoQuest = false, questWorld = "pirate", questLine = "All", questMoveType = "Walk", bossFarm = false, bossOneShot = false, bossWorld = "alien", bossMoveType = "Walk", oneShotRun = false, runWorld = "pirate", selectedRun = "pirate_lieutenant", runMoveType = "Walk", magnetDrops = false, magnetRadius = 120, raidOneShot = false, raidLoop = false, raidBase = "marines", raidTier = 0, raidMoveType = "Walk", autoTower = false, towerAutoRetry = false, towerId = "infinite", towerMoveType = "Walk", antiAfk = true, afkRenderOff = false, fpsCap = "Unlimited", starCount = 0, savedTeams = {}, modeTeams = { farm = "Current", boss = "Current", raid = "Current", tower = "Current" } } -- LeftShift is the game's Sprint
 
 pcall(function()
 	if isfile and isfile(CONFIG_FILE) then
@@ -3237,6 +3238,9 @@ if type(Settings.afkRenderOff) == "boolean" then
 end
 if type(Settings.fpsCap) == "string" and (Settings.fpsCap == "30" or Settings.fpsCap == "45" or Settings.fpsCap == "60" or Settings.fpsCap == "90" or Settings.fpsCap == "Unlimited") then
 	S.fpsCap = Settings.fpsCap
+end
+if type(Settings.starCount) == "number" and Settings.starCount >= 0 then
+	S.starCount = math.floor(Settings.starCount)
 end
 local function applyFpsCap()
 	if not setfpscap then
@@ -3989,17 +3993,22 @@ local function slider(page, text, min, max, get, set)
 	local fill = make("Frame", { Size = UDim2.fromScale(0, 1), BackgroundColor3 = T.Accent, BorderSizePixel = 0, ZIndex = 4, Parent = track }, { corner(3) })
 	local knob = make("Frame", { Size = UDim2.fromOffset(12, 12), AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromScale(0, 0.5), BackgroundColor3 = T.KnobOn, BorderSizePixel = 0, ZIndex = 5, Parent = track }, { corner(6) })
 	local hit = make("TextButton", { Size = UDim2.new(1, 0, 0, 24), Position = UDim2.new(0, 0, 0, 22), BackgroundTransparency = 1, Text = "", ZIndex = 6, Parent = r })
+	local function getMax()
+		return type(max) == "function" and max() or max
+	end
 	local function refresh()
-		local v = get()
-		local a = (v - min) / math.max(max - min, 1)
+		local m = getMax()
+		local v = math.clamp(get(), min, m)
+		local a = (v - min) / math.max(m - min, 1)
 		fill.Size = UDim2.fromScale(a, 1)
 		knob.Position = UDim2.fromScale(a, 0.5)
 		label.Text = text(v)
 	end
 	local dragging = false
 	local function apply(x)
+		local m = getMax()
 		local a = math.clamp((x - track.AbsolutePosition.X) / math.max(track.AbsoluteSize.X, 1), 0, 1)
-		set(math.floor(min + a * (max - min) + 0.5))
+		set(math.floor(min + a * (m - min) + 0.5))
 		refresh()
 	end
 	table.insert(connections, hit.InputBegan:Connect(function(input)
@@ -4657,12 +4666,26 @@ end, function()
 	end
 	return items
 end, nil, true)
+local function currentMaxPulls()
+	local cfg = BannerConfig[S.starBanner] or BannerConfig.alien
+	local extraPulls = RepairRules.extraPulls(
+		Fusion.peek(DataService.Fusion.Repaired),
+		Fusion.peek(DataService.Fusion.ExtraPulls)
+	)
+	return math.max(1, (cfg and BannerRules.maxPulls(cfg, extraPulls)) or 10)
+end
 slider(starPage, function(v)
-	return 'Pulls per summon: <font color="#FF2A3D">' .. tostring(v) .. "x</font>"
-end, 1, 10, function()
+	local m = currentMaxPulls()
+	if v <= 0 then
+		return 'Pulls per summon: <font color="#FF2A3D">Max (' .. tostring(m) .. "x)</font>"
+	end
+	return 'Pulls per summon: <font color="#FF2A3D">' .. tostring(v) .. 'x</font> (max ' .. tostring(m) .. "x)"
+end, 0, currentMaxPulls, function()
 	return S.starCount
 end, function(v)
 	S.starCount = v
+	Settings.starCount = v
+	saveSettings()
 end)
 slider(starPage, function(v)
 	return 'Delay between pulls: <font color="#FF2A3D">' .. tostring(v) .. "s</font> (human rate)"

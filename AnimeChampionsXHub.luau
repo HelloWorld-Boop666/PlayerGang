@@ -4145,6 +4145,51 @@ end
 
 -- Auto Farm
 local farmPage = newPage("Auto Farm", 1)
+local function modeTeamDropdown(page, labelPrefix, modeKey)
+	dropList(page, function()
+		return labelPrefix .. ': <font color="#FF2A3D">' .. tostring(S.modeTeams[modeKey] or "Current") .. "</font>"
+	end, function()
+		local items = {
+			{
+				text = "Current",
+				right = "equipped now",
+				isOn = function()
+					return (S.modeTeams[modeKey] or "Current") == "Current"
+				end,
+				onClick = function()
+					S.modeTeams[modeKey] = "Current"
+					Settings.modeTeams = S.modeTeams
+					saveSettings()
+				end,
+			},
+		}
+		for _, slot in ipairs(TEAM_SLOTS) do
+			local saved = S.savedTeams[slot]
+			local cnt = type(saved) == "table" and #saved or 0
+			table.insert(items, {
+				text = cnt > 0 and slot or ('<font color="#6E6A6E">' .. slot .. "</font>"),
+				right = cnt > 0 and (tostring(cnt) .. " champs") or "(empty)",
+				isOn = function()
+					return S.modeTeams[modeKey] == slot
+				end,
+				onClick = function()
+					S.modeTeams[modeKey] = slot
+					Settings.modeTeams = S.modeTeams
+					saveSettings()
+				end,
+			})
+		end
+		return items
+	end, function()
+		local parts = { tostring(S.modeTeams[modeKey] or "Current") }
+		for _, slot in ipairs(TEAM_SLOTS) do
+			local saved = S.savedTeams[slot]
+			table.insert(parts, tostring(type(saved) == "table" and #saved or 0))
+		end
+		return table.concat(parts, ":")
+	end, true)
+end
+
 section(farmPage, "Auto Farm")
 toggle(farmPage, "Auto Farm", function()
 	return S.autoFarm
@@ -4158,6 +4203,14 @@ end, function(v)
 		Settings.autoQuest = false
 		saveSettings()
 	end
+end)
+modeTeamDropdown(farmPage, "Team Farm", "farm")
+toggle(farmPage, "Fast Snap Team (unequip/equip on arrival)", function()
+	return S.fastSnapTeam
+end, function(v)
+	S.fastSnapTeam = v
+	Settings.fastSnapTeam = v
+	saveSettings()
 end)
 
 -- Select Type (movement)
@@ -4236,59 +4289,6 @@ end, function()
 	return items
 end, nil, true)
 
-local function modeTeamDropdown(page, labelPrefix, modeKey)
-	dropList(page, function()
-		return labelPrefix .. ': <font color="#FF2A3D">' .. tostring(S.modeTeams[modeKey] or "Current") .. "</font>"
-	end, function()
-		local items = {
-			{
-				text = "Current",
-				right = "equipped now",
-				isOn = function()
-					return (S.modeTeams[modeKey] or "Current") == "Current"
-				end,
-				onClick = function()
-					S.modeTeams[modeKey] = "Current"
-					Settings.modeTeams = S.modeTeams
-					saveSettings()
-				end,
-			},
-		}
-		for _, slot in ipairs(TEAM_SLOTS) do
-			local saved = S.savedTeams[slot]
-			local cnt = type(saved) == "table" and #saved or 0
-			table.insert(items, {
-				text = cnt > 0 and slot or ('<font color="#6E6A6E">' .. slot .. "</font>"),
-				right = cnt > 0 and (tostring(cnt) .. " champs") or "(empty)",
-				isOn = function()
-					return S.modeTeams[modeKey] == slot
-				end,
-				onClick = function()
-					S.modeTeams[modeKey] = slot
-					Settings.modeTeams = S.modeTeams
-					saveSettings()
-				end,
-			})
-		end
-		return items
-	end, function()
-		local parts = { tostring(S.modeTeams[modeKey] or "Current") }
-		for _, slot in ipairs(TEAM_SLOTS) do
-			local saved = S.savedTeams[slot]
-			table.insert(parts, tostring(type(saved) == "table" and #saved or 0))
-		end
-		return table.concat(parts, ":")
-	end, true)
-end
-
-toggle(farmPage, "Fast Snap Team (unequip/equip on arrival)", function()
-	return S.fastSnapTeam
-end, function(v)
-	S.fastSnapTeam = v
-	Settings.fastSnapTeam = v
-	saveSettings()
-end)
-modeTeamDropdown(farmPage, "Team Farm", "farm")
 info(farmPage, function()
 	return string.format("FARM :: %s", S.farmStatus)
 end)
@@ -4390,6 +4390,7 @@ end, function(v)
 	end
 	saveSettings()
 end)
+modeTeamDropdown(farmPage, "Boss Team", "boss")
 dropList(farmPage, function()
 	return 'Boss World: <font color="#FF2A3D">' .. tostring(S.bossWorld) .. "</font>"
 end, function()
@@ -4432,7 +4433,6 @@ end, function()
 	end
 	return items
 end, nil, true)
-modeTeamDropdown(farmPage, "Boss Team", "boss")
 info(farmPage, function()
 	return string.format("BOSS :: %s  |  kills %d", S.bossStatus, S.bossKills)
 end)
@@ -4845,6 +4845,7 @@ end, function(v)
 	end
 	saveSettings()
 end)
+modeTeamDropdown(modesPage, "Raid Team", "raid")
 
 local RAID_LIST = {
 	{ id = "marines", label = "Marines", diff = "1 - Easiest" },
@@ -4962,7 +4963,6 @@ end, function()
 	return items
 end, nil, true)
 
-modeTeamDropdown(modesPage, "Raid Team", "raid")
 info(modesPage, function()
 	return string.format("RAID :: %s  |  clears %d", S.raidStatus, S.raidClears)
 end)
@@ -4997,6 +4997,8 @@ end, function(v)
 	Settings.towerAutoRetry = v
 	saveSettings()
 end)
+
+modeTeamDropdown(modesPage, "Tower Team", "tower")
 
 local TOWER_LIST = {
 	{ id = "infinite", label = "Infinite Tower", implemented = true },
@@ -5057,7 +5059,6 @@ end, function()
 	return items
 end, nil, true)
 
-modeTeamDropdown(modesPage, "Tower Team", "tower")
 info(modesPage, function()
 	local stats = Fusion.peek(DataService.Fusion.Stats) or {}
 	local bestF = tonumber(stats.HighestTowerFloor) or 0

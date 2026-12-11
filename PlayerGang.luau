@@ -94,8 +94,8 @@ assert(type(Core) == "table" and type(Core.Data) == "table", "[EPHS Hub] WolfCor
 
 local S = {
 	farm = false,
-	moveMode = "Walk", -- "Walk" (Humanoid:MoveTo + pathfinding) or "Tween" (TweenService on HRP)
-	tweenSpeedIndex = 2,
+	moveMode = "Walk", -- "Walk" (Humanoid:MoveTo + pathfinding) or "Tween" (smooth Heartbeat CFrame glide)
+	tweenSpeedIndex = 4, -- default 250 studs/s for smooth, fast Tween Teleport
 	targetMode = "Nearest", -- Nearest | Weakest | Strongest | BossFirst (old "LowestHP" = Weakest)
 	selectedMobs = {}, -- [EnemyName] = true; empty = any
 	mobVariants = {}, -- [Common|Giant|Golden|Tiny|Enchanted] = true; empty = any
@@ -765,52 +765,55 @@ local function walkTo(getGoal, stopAt, token)
 	return false
 end
 
--- Tween: anchored root + noclip while moving, then lands on a free, grounded spot before collisions return.
+-- Smooth per-frame Heartbeat glide (no TweenService leg stalls, no 0.15s landing pause, 16ms retarget reaction).
 local function tweenTo(getGoal, stopAt, token)
 	local root = getRoot()
 	if not root then
 		return false
 	end
-	local speed = CONFIG.TweenSpeeds[S.tweenSpeedIndex]
+	local speed = CONFIG.TweenSpeeds[S.tweenSpeedIndex] or 250
 	setNoclip(true)
 	tweenActiveSince = os.clock()
 	root.Anchored = true
 	local arrived = false
 	while token == moveToken and not stopped do
+		local dt = math.min(RunService.Heartbeat:Wait(), 0.05)
 		root = getRoot()
 		local goal = getGoal()
 		if not root or not goal then
 			break
 		end
-		if (goal - root.Position).Magnitude <= stopAt then
+		local pos = root.Position
+		local toGoal = goal - pos
+		local dist = toGoal.Magnitude
+		if dist <= stopAt then
 			arrived = true
 			break
 		end
-		local spot = findSafeSpot(goal, root.Position, math.max(stopAt - 3, 4)) or (goal + Vector3.new(0, 6, 0))
-		local distance = (spot - root.Position).Magnitude
-		local legTime = math.min(distance / speed, 1.5) -- re-aim every 1.5 s to follow a moving mob
-		local legDest = root.Position + (spot - root.Position) * math.min(1, speed * legTime / math.max(distance, 0.01))
-		local look = Vector3.new(goal.X, legDest.Y, goal.Z)
-		local cf = (look - legDest).Magnitude > 0.1 and CFrame.lookAt(legDest, look) or CFrame.new(legDest)
-		local tween = TweenService:Create(root, TweenInfo.new(math.max(legTime, 0.05), Enum.EasingStyle.Linear), { CFrame = cf })
-		activeTween = tween
-		tween:Play()
-		tween.Completed:Wait()
-		if activeTween == tween then
-			activeTween = nil
-		end
-		if (legDest - spot).Magnitude < 0.5 then
-			arrived = (goal - legDest).Magnitude <= stopAt + 4
-			if arrived then
-				break
-			end
+		-- Glide toward goal + slight vertical clearance so we never scrape terrain; drop smoothly as we approach
+		local clearance = dist > stopAt + 14 and 3 or 0.5
+		local aim = Vector3.new(goal.X, goal.Y + clearance, goal.Z)
+		local diff = aim - pos
+		local dAim = diff.Magnitude
+		local step = math.min(speed * dt, dAim)
+		local nextPos = dAim > 0.01 and (pos + (diff / dAim) * step) or aim
+		local look = Vector3.new(goal.X, nextPos.Y, goal.Z)
+		root.AssemblyLinearVelocity = Vector3.zero
+		root.AssemblyAngularVelocity = Vector3.zero
+		root.CFrame = (look - nextPos).Magnitude > 0.1 and CFrame.lookAt(nextPos, look) or CFrame.new(nextPos)
+		if (goal - nextPos).Magnitude <= stopAt then
+			arrived = true
+			break
 		end
 	end
-	-- landing: make sure we are not inside geometry before collisions come back
+	-- Clean grounded landing before restoring collisions (no dead wait)
 	root = getRoot()
 	if root then
 		local params = castParams()
-		if not isFree(root.Position, params) then
+		local g = groundAt(root.Position, params)
+		if g and isFree(g, params) then
+			root.CFrame = CFrame.new(g) * root.CFrame.Rotation
+		elseif not isFree(root.Position, params) then
 			local spot = findSafeSpot(root.Position, nil, 3)
 			if spot then
 				root.CFrame = CFrame.new(spot) * root.CFrame.Rotation
@@ -819,7 +822,6 @@ local function tweenTo(getGoal, stopAt, token)
 	end
 	releaseRoot()
 	tweenActiveSince = nil
-	task.wait(0.15)
 	setNoclip(false)
 	return arrived and token == moveToken
 end
@@ -1269,7 +1271,7 @@ local function farmLoop()
 					end
 				end
 				return target.Position
-			end, CONFIG.ApproachDistance)
+			end, S.moveMode == "Tween" and 24 or CONFIG.ApproachDistance)
 			if S._filterVer ~= myFilterVer or not passesFilters(target) then
 				S.target = nil
 				continue

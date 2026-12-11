@@ -2574,8 +2574,10 @@ end
 -- which mode's team applies right now (Passive rolls do not swap teams)
 local function activeTeamMode()
 	local o = S.modeOverride
-	if o == "Trial" or o == "Quest" then
-		return o
+	if inTrial() or o == "Trial" then
+		return "Trial"
+	elseif o == "Quest" then
+		return "Quest"
 	elseif o then
 		return nil
 	end
@@ -2585,9 +2587,23 @@ local function activeTeamMode()
 	return nil
 end
 
-local function targetHpPct()
+local function activeCombatTarget()
 	local t = S.target
-	if typeof(t) ~= "Instance" or isDead(t) then
+	if typeof(t) == "Instance" and t.Parent and not isDead(t) then
+		return t
+	end
+	for _, shadow in ipairs(getMyShadows()) do
+		local v = shadow:FindFirstChild("Target_Enemy")
+		if v and typeof(v.Value) == "Instance" and v.Value.Parent and not isDead(v.Value) then
+			return v.Value
+		end
+	end
+	return nil
+end
+
+local function targetHpPct()
+	local t = activeCombatTarget()
+	if not t then
 		return nil
 	end
 	local hp, max = tonumber(t:GetAttribute("Health")), tonumber(t:GetAttribute("MaxHealth"))
@@ -2646,6 +2662,9 @@ local pendingDrops = {}
 local TIER_MODES = { Farm = true, Quest = true }
 local lastTier = nil -- category of the latest live target (fallback when a drop has no origin)
 local function tierAllowed(cfg, mode, tier)
+	if mode == "Trial" and cfg and cfg.bossOnly then
+		return tier == "Boss"
+	end
 	local set = TIER_MODES[mode] and cfg.switchTiers
 	if type(set) ~= "table" or next(set) == nil then
 		return true
@@ -2653,8 +2672,8 @@ local function tierAllowed(cfg, mode, tier)
 	return tier ~= nil and set[tier] == true
 end
 local function targetTier()
-	local t = S.target
-	if typeof(t) == "Instance" and t.Parent then
+	local t = activeCombatTarget()
+	if t then
 		return t:GetAttribute("Difficult")
 	end
 	return nil
@@ -2749,12 +2768,15 @@ task.spawn(function()
 			if pct then
 				lastTier = tier
 			end
+			local curTarget = activeCombatTarget()
 			if cfg.switch and at > 0 and at < 100 and pct and pct <= at and tierAllowed(cfg, mode, tier) then
 				wantName = cfg.switch
-				finishing = S.target
+				finishing = curTarget
 			end
 			if finishing and isDead(finishing) then
 				rewardHold = { team = cfg.switch, at = os.clock(), coins = Core.Data.Coins }
+				finishing = nil
+			elseif finishing and curTarget and finishing ~= curTarget then
 				finishing = nil
 			end
 			if rewardHold then
@@ -2762,7 +2784,8 @@ task.spawn(function()
 				if landed and not rewardHold.landedAt then
 					rewardHold.landedAt = os.clock()
 				end
-				if (rewardHold.landedAt and os.clock() - rewardHold.landedAt > 0.15) or os.clock() - rewardHold.at > 3 or not rewardHold.team then
+				local maxHold = mode == "Trial" and 0.8 or 3.0
+				if (rewardHold.landedAt and os.clock() - rewardHold.landedAt > 0.15) or os.clock() - rewardHold.at > maxHold or not rewardHold.team then
 					rewardHold = nil
 				else
 					wantName = rewardHold.team
@@ -3967,6 +3990,11 @@ local function modeTeamBlock(page, mode)
 			return cfg().fromRoom or 0
 		end, function(v)
 			cfg().fromRoom = v
+		end)
+		toggle(page, "Switch only on Boss", function()
+			return cfg().bossOnly == true
+		end, function(v)
+			cfg().bossOnly = v
 		end)
 	end
 end

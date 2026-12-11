@@ -160,7 +160,7 @@ local connections = {}
 local stopped = false
 local moveToken = 0 -- bump to cancel any running movement
 local activeTween = nil
-local filterVersion = 0 -- bumped whenever selectedMobs / mobVariants / tiers / targetMode change
+S._filterVer = 0 -- bumped whenever selectedMobs / mobVariants / tiers / targetMode change
 local unreachable = {} -- [enemy Instance] = os.clock() when it was given up on
 
 ------------------------------------------------------------------------------
@@ -918,8 +918,8 @@ end
 
 local sent = {}
 
-local function bumpFilters()
-	filterVersion += 1
+function S._bumpFilters()
+	S._filterVer = (S._filterVer or 0) + 1
 	S.target = nil
 	table.clear(sent)
 	table.clear(unreachable)
@@ -1208,7 +1208,7 @@ local function farmLoop()
 				continue
 			end
 		end
-		local myFilterVer = filterVersion
+		local myFilterVer = S._filterVer
 		local target = pickTarget(root, (starMode or roomStand) and CONFIG.AttackRange or nil, starMode)
 		if target ~= S.target then
 			table.clear(sent)
@@ -1234,7 +1234,7 @@ local function farmLoop()
 			local sight = trialSight.active()
 			local lastPrioCheck = os.clock()
 			local reached, reason = moveTo(function()
-				if isDead(target) or filterVersion ~= myFilterVer or not passesFilters(target) then
+				if isDead(target) or S._filterVer ~= myFilterVer or not passesFilters(target) then
 					return nil
 				end
 				local r = getRoot()
@@ -1258,7 +1258,7 @@ local function farmLoop()
 				end
 				return target.Position
 			end, CONFIG.ApproachDistance)
-			if filterVersion ~= myFilterVer or not passesFilters(target) then
+			if S._filterVer ~= myFilterVer or not passesFilters(target) then
 				S.target = nil
 				continue
 			end
@@ -1288,7 +1288,7 @@ local function farmLoop()
 		local lastHp = tonumber(target:GetAttribute("Health"))
 		started = os.clock()
 		while (S.farm or (starMode and S.starAttack)) and not stopped and not isDead(target) do
-			if filterVersion ~= myFilterVer or not (if starMode then passesStarFilters(target) else passesFilters(target)) then
+			if S._filterVer ~= myFilterVer or not (if starMode then passesStarFilters(target) else passesFilters(target)) then
 				S.target = nil
 				break -- filter or priority changed: retarget immediately
 			end
@@ -3663,7 +3663,7 @@ end)
 		chips[name] = b
 		table.insert(connections, b.MouseButton1Click:Connect(function()
 			S.mobVariants[name] = not S.mobVariants[name] or nil
-			bumpFilters()
+			S._bumpFilters()
 		end))
 	end
 	table.insert(refreshers, function()
@@ -3688,7 +3688,7 @@ selector(farmPage, "Target priority", { "Nearest", "Weakest", "Strongest", "Boss
 	return S.targetMode
 end, function(v)
 	S.targetMode = v
-	bumpFilters()
+	S._bumpFilters()
 end)
 
 
@@ -4150,7 +4150,7 @@ do
 				rows[name] = r
 				rowConns[name] = r.MouseButton1Click:Connect(function()
 					S.selectedMobs[name] = not S.selectedMobs[name] or nil
-					bumpFilters()
+					S._bumpFilters()
 					refresh()
 				end)
 			end
@@ -4178,7 +4178,7 @@ do
 	table.insert(connections, okBtn.MouseButton1Click:Connect(mobsPicker.Close))
 	table.insert(connections, clearBtn.MouseButton1Click:Connect(function()
 		table.clear(S.selectedMobs)
-		bumpFilters()
+		S._bumpFilters()
 		refresh()
 	end))
 end
@@ -4729,13 +4729,13 @@ local passiveList = make("Frame", {
 	Parent = shadowPage,
 }, { make("UIListLayout", { Padding = UDim.new(0, 3), SortOrder = Enum.SortOrder.LayoutOrder }) })
 local passiveRows, passiveKey = {}, nil
-local passiveConns = {}
+S._passiveConns = {}
 table.insert(connections, {
 	Disconnect = function()
-		for _, pc in ipairs(passiveConns) do
+		for _, pc in ipairs(S._passiveConns) do
 			pcall(pc.Disconnect, pc)
 		end
-		table.clear(passiveConns)
+		table.clear(S._passiveConns)
 	end,
 })
 local function rebuildPassiveList()
@@ -4756,10 +4756,10 @@ local function rebuildPassiveList()
 	local key = table.concat(keyParts, "|")
 	if key ~= passiveKey then
 		passiveKey = key
-		for _, pc in ipairs(passiveConns) do
+		for _, pc in ipairs(S._passiveConns) do
 			pcall(pc.Disconnect, pc)
 		end
-		table.clear(passiveConns)
+		table.clear(S._passiveConns)
 		for _, b in pairs(passiveRows) do
 			b:Destroy()
 		end
@@ -4787,7 +4787,7 @@ local function rebuildPassiveList()
 				Parent = passiveList,
 			}, { corner(4), make("UIPadding", { PaddingLeft = UDim.new(0, 10) }) })
 			passiveRows[e.id] = b
-			table.insert(passiveConns, b.MouseButton1Click:Connect(function()
+			table.insert(S._passiveConns, b.MouseButton1Click:Connect(function()
 				S.passiveShadow = e.id
 				S.passiveTeam = nil -- picking one character leaves team mode
 				passiveBlocked = nil
@@ -5155,13 +5155,13 @@ local fuseList = make("Frame", {
 	Parent = starPage,
 }, { make("UIListLayout", { Padding = UDim.new(0, 3), SortOrder = Enum.SortOrder.LayoutOrder }) })
 local fuseRows, fuseKey = {}, nil
-local fuseConns = {}
+S._fuseConns = {}
 table.insert(connections, {
 	Disconnect = function()
-		for _, fc in ipairs(fuseConns) do
+		for _, fc in ipairs(S._fuseConns) do
 			pcall(fc.Disconnect, fc)
 		end
-		table.clear(fuseConns)
+		table.clear(S._fuseConns)
 	end,
 })
 local function rebuildFuseList()
@@ -5182,10 +5182,10 @@ local function rebuildFuseList()
 	local key = table.concat(keyParts, "|")
 	if key ~= fuseKey then
 		fuseKey = key
-		for _, fc in ipairs(fuseConns) do
+		for _, fc in ipairs(S._fuseConns) do
 			pcall(fc.Disconnect, fc)
 		end
-		table.clear(fuseConns)
+		table.clear(S._fuseConns)
 		for _, b in pairs(fuseRows) do
 			b:Destroy()
 		end
@@ -5224,7 +5224,7 @@ local function rebuildFuseList()
 			}, { corner(4), make("UIPadding", { PaddingLeft = UDim.new(0, 10) }) })
 			b:SetAttribute("ShadowId", e.id)
 			fuseRows[e.id] = b
-			table.insert(fuseConns, b.MouseButton1Click:Connect(function()
+			table.insert(S._fuseConns, b.MouseButton1Click:Connect(function()
 				Bridge:FireServer("General", "AntiAfk", "Fuse_Select", e.id)
 			end))
 		end

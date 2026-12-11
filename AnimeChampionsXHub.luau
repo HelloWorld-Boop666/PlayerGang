@@ -83,8 +83,10 @@ pcall(function()
 	DropVisuals = require(ReplicatedStorage.Client:WaitForChild("drops"):WaitForChild("DropVisuals"))
 end)
 local RaidMode
+local LobbyService
 pcall(function()
 	RaidMode = require(ReplicatedStorage.Config:WaitForChild("RaidMode"))
+	LobbyService = require(Services:WaitForChild("ClientLobbyService"))
 end)
 restoreIdentity()
 
@@ -159,6 +161,14 @@ local S = {
 	ascendCount = 0,
 	ascendStatus = "Idle",
 
+	raidOneShot = false,
+	raidLoop = false,
+	raidBase = "marines",
+	raidTier = 0,
+	raidMoveType = "Walk",
+	raidClears = 0,
+	raidStatus = "Off",
+
 	autoStatReroll = false,
 	statChampionUid = nil,
 	statLocked = {}, -- [statId] = true
@@ -199,7 +209,7 @@ task.spawn(function()
 		-- (suppressed only during basic_attack_kill quests like ninja_fire_missions_2)
 		local inRun = ReplicatedStorage:FindFirstChild("GamemodeState") ~= nil
 		local questWantsUlt = S.autoQuest and not (questState and questState.suppressUlt)
-		local farmFight = (S.autoFarm or S.farmRadius or S.bossFarm or questWantsUlt or S.oneShotRun) and (inRun or LocalPlayer:GetAttribute("OverworldCombatState") == "in")
+		local farmFight = (S.autoFarm or S.farmRadius or S.bossFarm or questWantsUlt or S.oneShotRun or S.raidOneShot or S.raidLoop) and (inRun or LocalPlayer:GetAttribute("OverworldCombatState") == "in")
 		if S.autoUlt or farmFight then
 			local roster = equippedUids()
 			local readyCount = 0
@@ -2247,6 +2257,235 @@ task.spawn(function()
 end)
 
 ---------------------------------------------------------------------------------------------------
+-- Auto Raid (1x or Loop): warps to Raids in Champion City, joins a lobby pad if needed, launches
+-- chosen raid + tier (0..10), fights all stages + Raid_ReadyNextStage, opens all chests (9s/2s),
+-- then votes "retry" (Loop) or disables itself & votes "lobby" (1x).
+---------------------------------------------------------------------------------------------------
+
+local raidState = { target = nil, orderedAt = 0, walking = false, clearedAt = 0 }
+
+task.spawn(function()
+	local raidHadMob = false
+	while not stopped do
+		local ok, err = pcall(function()
+			local active = S.raidOneShot or S.raidLoop
+			if not active then
+				if raidState.walking then
+					Walker.stop()
+					raidState.walking = false
+				end
+				raidState.target = nil
+				raidState.clearedAt = 0
+				raidHadMob = false
+				S.raidStatus = "Off"
+				return
+			end
+			local root, hum = myRoot()
+			if not root or not hum or hum.Health <= 0 then
+				S.raidStatus = "Waiting for the character"
+				return
+			end
+
+			local gs = ReplicatedStorage:FindFirstChild("GamemodeState")
+			if gs and not currentWorld() then
+				local label = tostring(gs:GetAttribute("StageLabel") or gs:GetAttribute("ActivityId") or "Raid")
+				local packs = worldPacks()
+				if #packs > 0 then
+					raidHadMob = true
+					raidState.clearedAt = 0
+					if raidState.target and not packAlive(raidState.target) then
+						raidState.target = nil
+					end
+					if not raidState.target then
+						local best, bestDist
+						for _, info in ipairs(packs) do
+							local d = flatDist(info.centroid, root.Position)
+							if not best or d < bestDist then
+								best, bestDist = info, d
+							end
+						end
+						if best then
+							raidState.target = best.pack
+							raidState.orderedAt = 0
+						end
+					end
+					if raidState.target then
+						local centroid = Packs.activeCentroid(raidState.target)
+						if centroid then
+							local dist = flatDist(centroid, root.Position)
+							if isFighting(raidState.target) then
+								if dist > CLOSE_RANGE then
+									raidState.walking = true
+									Walker.step(centroid, CLOSE_RANGE, S.raidMoveType)
+								elseif raidState.walking then
+									Walker.stop()
+									raidState.walking = false
+								end
+								S.raidStatus = string.format("%s: fighting (%.0f studs)", label, dist)
+								return
+							end
+							if dist <= ORDER_RANGE then
+								local now = os.clock()
+								if now - raidState.orderedAt >= 2.5 then
+									if engage(raidState.target) then
+										raidState.orderedAt = now
+									end
+								end
+							end
+							if dist > CLOSE_RANGE then
+								raidState.walking = true
+								Walker.step(centroid, CLOSE_RANGE, S.raidMoveType)
+								S.raidStatus = string.format("%s: moving (%.0f studs)", label, dist)
+							elseif raidState.walking then
+								Walker.stop()
+								raidState.walking = false
+							end
+						end
+					end
+					return
+				end
+
+				-- Intermission between Raid stages
+				if gs:GetAttribute("Intermission") or gs:GetAttribute("IntermissionEndsAt") then
+					S.raidStatus = label .. ": readying next stage..."
+					pcall(function()
+						if Network.Raid_ReadyNextStage then
+							Network.Raid_ReadyNextStage:FireServer()
+						end
+					end)
+					task.wait(1.0)
+					return
+				end
+
+				local rem = gs:GetAttribute("EnemiesRemaining")
+				if rem == 0 or raidHadMob then
+					if raidState.clearedAt == 0 then
+						raidState.clearedAt = os.clock()
+					end
+					local chest, chestId, chestPos, chestDist = findOpenableChest(root.Position)
+					if chest and chestId and chestPos then
+						if chestDist > 12 then
+							raidState.walking = true
+							Walker.step(chestPos, 10, S.raidMoveType)
+							S.raidStatus = string.format("%s: moving to chest (%.0f studs)", label, chestDist)
+							return
+						end
+						if raidState.walking then
+							Walker.stop()
+							raidState.walking = false
+						end
+						S.raidStatus = label .. ": opening chest..."
+						bossState.openedChests[chestId] = true
+						pcall(function()
+							Network.OpenChest:FireServer(chestId)
+						end)
+						task.wait(1.0)
+						return
+					end
+					if raidState.walking then
+						Walker.stop()
+						raidState.walking = false
+					end
+					local anyOpened = next(bossState.openedChests) ~= nil
+					if os.clock() - raidState.clearedAt < (anyOpened and 2.0 or 9.0) then
+						S.raidStatus = label .. (anyOpened and ": collecting chest rewards..." or ": waiting for chest...")
+						return
+					end
+					if raidHadMob then
+						S.raidClears += 1
+						raidHadMob = false
+					end
+					if S.raidLoop then
+						S.raidStatus = label .. " cleared! Voting Retry (Loop)..."
+						pcall(function()
+							Network.MatchResults_SetVote:FireServer("retry", 1)
+						end)
+					else
+						Settings.raidOneShot = false
+						saveSettings()
+						S.raidStatus = label .. " cleared! Returning (auto-off)..."
+						pcall(function()
+							Network.MatchResults_SetVote:FireServer("lobby", 1)
+						end)
+					end
+					task.wait(2)
+				else
+					S.raidStatus = label .. ": waiting for enemies..."
+				end
+				return
+			end
+
+			-- In Overworld / City: ensure we are at Raids & in a lobby, then choose raid + tier + ready
+			if next(bossState.openedChests) ~= nil then
+				table.clear(bossState.openedChests)
+			end
+			local inLobby = LobbyService and LobbyService.CurrentLobby and (Fusion.peek(LobbyService.CurrentLobby) ~= nil)
+			if not inLobby then
+				local mapId = LocalPlayer:GetAttribute("MapId")
+				if mapId ~= "champion_city" then
+					S.raidStatus = "Warping to Raids (Champion City)..."
+					if not Fusion.peek(HubWarpService.Busy) then
+						pcall(HubWarpService.Warp, "Raids")
+						local wEnd = os.clock() + 10
+						while not stopped and (S.raidOneShot or S.raidLoop) and Fusion.peek(HubWarpService.Busy) and os.clock() < wEnd do
+							task.wait(0.25)
+						end
+					end
+					task.wait(0.8)
+					return
+				end
+				-- Look for a RaidPrompt part and walk/trigger it to create a lobby
+				local promptTag = (RaidMode and RaidMode.PROMPT_TAG) or "RaidPrompt"
+				local bestPart, bestDist
+				for _, inst in ipairs(CollectionService:GetTagged(promptTag)) do
+					if inst:IsA("BasePart") then
+						local d = flatDist(inst.Position, root.Position)
+						if not bestDist or d < bestDist then
+							bestPart, bestDist = inst, d
+						end
+					end
+				end
+				if bestPart then
+					if bestDist > 10 then
+						raidState.walking = true
+						Walker.step(bestPart.Position, 6, S.raidMoveType)
+						S.raidStatus = string.format("Walking to Raid pad (%.0f studs)", bestDist)
+						return
+					end
+					if raidState.walking then
+						Walker.stop()
+						raidState.walking = false
+					end
+					local pp = bestPart:FindFirstChildWhichIsA("ProximityPrompt", true)
+					if pp and type(fireproximityprompt) == "function" then
+						pcall(fireproximityprompt, pp)
+					end
+					task.wait(0.8)
+				end
+			end
+
+			S.raidStatus = string.format("Launching %s (Tier %d)...", tostring(S.raidBase), S.raidTier)
+			pcall(function()
+				if LobbyService and LobbyService.SetChosenChallenge then
+					LobbyService.SetChosenChallenge(S.raidBase, S.raidTier)
+				else
+					Network.Lobby_SetChosenChallenge:FireServer(S.raidBase, S.raidTier)
+				end
+			end)
+			task.wait(0.6)
+			pcall(function()
+				Network.Lobby_SetReady:FireServer(true, 1)
+			end)
+			task.wait(3.5)
+		end)
+		if not ok then
+			S.raidStatus = "Error: " .. tostring(err):sub(1, 80)
+		end
+		task.wait(0.25)
+	end
+end)
+
+---------------------------------------------------------------------------------------------------
 -- UI kit: same REDLINE look as the Player Gang hub (Anime Combat): black/red panel, neon border,
 -- corner brackets, sidebar tabs, [NN] section pills, Gotham fonts and sizes.
 ---------------------------------------------------------------------------------------------------
@@ -2272,7 +2511,7 @@ local T = {
 
 local HttpService = game:GetService("HttpService")
 local CONFIG_FILE = "ACX_hub_config.json"
-local Settings = { hideKey = "RightShift", autoQuest = false, questWorld = "pirate", questLine = "All", questMoveType = "Walk", bossFarm = false, bossWorld = "alien", bossMoveType = "Walk", oneShotRun = false, runWorld = "pirate", selectedRun = "pirate_lieutenant", runMoveType = "Walk", magnetDrops = false, magnetRadius = 120 } -- LeftShift is the game's Sprint
+local Settings = { hideKey = "RightShift", autoQuest = false, questWorld = "pirate", questLine = "All", questMoveType = "Walk", bossFarm = false, bossWorld = "alien", bossMoveType = "Walk", oneShotRun = false, runWorld = "pirate", selectedRun = "pirate_lieutenant", runMoveType = "Walk", magnetDrops = false, magnetRadius = 120, raidOneShot = false, raidLoop = false, raidBase = "marines", raidTier = 0, raidMoveType = "Walk" } -- LeftShift is the game's Sprint
 
 pcall(function()
 	if isfile and isfile(CONFIG_FILE) then
@@ -2294,13 +2533,26 @@ local function saveSettings()
 	end)
 end
 
--- Restore Auto Quest, Boss Farm, or One-Shot Run across place teleports
-if Settings.oneShotRun then
+-- Restore Auto Quest, Boss Farm, Raid, or One-Shot Run across place teleports
+if Settings.raidLoop then
+	S.raidLoop = true
+elseif Settings.raidOneShot then
+	S.raidOneShot = true
+elseif Settings.oneShotRun then
 	S.oneShotRun = true
 elseif Settings.bossFarm then
 	S.bossFarm = true
 elseif Settings.autoQuest then
 	S.autoQuest = true
+end
+if type(Settings.raidBase) == "string" and Settings.raidBase ~= "" then
+	S.raidBase = Settings.raidBase
+end
+if type(Settings.raidTier) == "number" then
+	S.raidTier = math.clamp(math.floor(Settings.raidTier), 0, 10)
+end
+if Settings.raidMoveType == "Walk" or Settings.raidMoveType == "Tween Teleport" then
+	S.raidMoveType = Settings.raidMoveType
 end
 if type(Settings.runWorld) == "string" and Settings.runWorld ~= "" then
 	S.runWorld = Settings.runWorld
@@ -3580,6 +3832,128 @@ end)
 
 -- Auto Modes (below Auto Star)
 local modesPage = newPage("Auto Modes", 3)
+section(modesPage, "Auto Raid")
+toggle(modesPage, "Start Raid (1x — auto-off on return)", function()
+	return S.raidOneShot
+end, function(v)
+	S.raidOneShot = v
+	Settings.raidOneShot = v
+	if v then
+		S.raidLoop = false
+		Settings.raidLoop = false
+		S.autoFarm = false
+		S.farmRadius = false
+		S.bossFarm = false
+		S.autoQuest = false
+		S.oneShotRun = false
+		Settings.bossFarm = false
+		Settings.autoQuest = false
+		Settings.oneShotRun = false
+		pcall(Walker.stop)
+	end
+	saveSettings()
+end)
+toggle(modesPage, "Auto Raid (Loop until disabled)", function()
+	return S.raidLoop
+end, function(v)
+	S.raidLoop = v
+	Settings.raidLoop = v
+	if v then
+		S.raidOneShot = false
+		Settings.raidOneShot = false
+		S.autoFarm = false
+		S.farmRadius = false
+		S.bossFarm = false
+		S.autoQuest = false
+		S.oneShotRun = false
+		Settings.bossFarm = false
+		Settings.autoQuest = false
+		Settings.oneShotRun = false
+		pcall(Walker.stop)
+	end
+	saveSettings()
+end)
+
+local RAID_LIST = {
+	{ id = "marines", label = "Marines", diff = "1 - Easiest" },
+	{ id = "fire_clan", label = "Fire Clan", diff = "2 - Medium" },
+	{ id = "curse_city", label = "Curse City", diff = "3 - Hard" },
+	{ id = "ant_hive", label = "Ant Hive", diff = "4 - Hardest" },
+}
+dropList(modesPage, function()
+	local name = tostring(S.raidBase)
+	for _, r in ipairs(RAID_LIST) do
+		if r.id == S.raidBase then
+			name = r.label
+			break
+		end
+	end
+	return 'Select Raid: <font color="#FF2A3D">' .. name .. "</font>"
+end, function()
+	local items = {}
+	for _, r in ipairs(RAID_LIST) do
+		table.insert(items, {
+			text = r.label,
+			right = r.diff,
+			isOn = function()
+				return S.raidBase == r.id
+			end,
+			onClick = function()
+				S.raidBase = r.id
+				Settings.raidBase = r.id
+				saveSettings()
+			end,
+		})
+	end
+	return items
+end, nil, true)
+
+dropList(modesPage, function()
+	local tLabel = S.raidTier == 0 and "Tier 0 (Intro)" or ("Tier " .. tostring(S.raidTier))
+	return 'Select Tier: <font color="#FF2A3D">' .. tLabel .. "</font>"
+end, function()
+	local items = {}
+	for t = 0, 10 do
+		table.insert(items, {
+			text = t == 0 and "Tier 0 (Intro)" or ("Tier " .. tostring(t)),
+			right = "tier " .. tostring(t),
+			isOn = function()
+				return S.raidTier == t
+			end,
+			onClick = function()
+				S.raidTier = t
+				Settings.raidTier = t
+				saveSettings()
+			end,
+		})
+	end
+	return items
+end, nil, true)
+
+dropList(modesPage, function()
+	return 'Raid Move Type: <font color="#FF2A3D">' .. S.raidMoveType .. "</font>"
+end, function()
+	local items = {}
+	for _, m in ipairs({ "Walk", "Tween Teleport" }) do
+		table.insert(items, {
+			text = m,
+			right = m == "Tween Teleport" and "~72 studs/s, ground" or "Path + Dash",
+			isOn = function()
+				return S.raidMoveType == m
+			end,
+			onClick = function()
+				S.raidMoveType = m
+				Settings.raidMoveType = m
+				saveSettings()
+			end,
+		})
+	end
+	return items
+end, nil, true)
+
+info(modesPage, function()
+	return string.format("RAID :: %s  |  clears %d", S.raidStatus, S.raidClears)
+end)
 
 -- Auto Currency
 local traitPage = newPage("Auto Currency", 4)
@@ -4423,6 +4797,8 @@ function api.Destroy()
 	S.autoStar = false
 	S.autoTrait = false
 	S.autoStatReroll = false
+	S.raidOneShot = false
+	S.raidLoop = false
 	S.magnetDrops = false
 	pcall(applyMagnet)
 	pcall(Walker.stop)

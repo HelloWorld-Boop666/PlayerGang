@@ -5718,13 +5718,16 @@ toggle(miscPage, "Anti AFK", function()
 end, function(v)
 	S.antiAfk = v
 end)
-toggle(miscPage, "AFK Mode (3D Render Off — saves GPU)", function()
+toggle(miscPage, "AFK Mode (3D Render Off + 30 FPS)", function()
 	return S.afkRenderOff
 end, function(v)
 	S.afkRenderOff = v
 	pcall(function()
 		RunService:Set3dRenderingEnabled(not v)
 	end)
+	if setfpscap then
+		pcall(setfpscap, v and 30 or 0)
+	end
 end)
 local miscInfo = info(miscPage, 24)
 section(miscPage, "Hub")
@@ -5904,6 +5907,9 @@ local function stop()
 	pcall(function()
 		RunService:Set3dRenderingEnabled(true)
 	end)
+	if setfpscap then
+		pcall(setfpscap, 0)
+	end
 	cancelMovement()
 	for _, c in ipairs(connections) do
 		c:Disconnect()

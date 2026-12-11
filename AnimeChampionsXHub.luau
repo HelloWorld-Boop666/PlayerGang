@@ -5768,13 +5768,16 @@ end, function(v)
 	applyAntiAfk()
 	saveSettings()
 end)
-toggle(miscPage, "AFK Mode (3D Render Off — saves GPU)", function()
+toggle(miscPage, "AFK Mode (3D Render Off + 30 FPS)", function()
 	return S.afkRenderOff
 end, function(v)
 	S.afkRenderOff = v
 	pcall(function()
 		RunService:Set3dRenderingEnabled(not v)
 	end)
+	if setfpscap then
+		pcall(setfpscap, v and 30 or 0)
+	end
 end)
 info(miscPage, function()
 	local n = 0
@@ -5880,6 +5883,9 @@ function api.Destroy()
 	pcall(function()
 		RunService:Set3dRenderingEnabled(true)
 	end)
+	if setfpscap then
+		pcall(setfpscap, 0)
+	end
 	pcall(applyAntiAfk)
 	pcall(applyMagnet)
 	pcall(Walker.stop)

@@ -2661,9 +2661,20 @@ local pendingDrops = {}
 -- "Difficult" attribute: Easy .. Impossible, Mini Boss, Boss). Empty = every category.
 local TIER_MODES = { Farm = true, Quest = true }
 local lastTier = nil -- category of the latest live target (fallback when a drop has no origin)
-local function tierAllowed(cfg, mode, tier)
-	if mode == "Trial" and cfg and cfg.bossOnly then
-		return tier == "Boss"
+local lastMaxHp = 0 -- MaxHealth of the latest live target (fallback for Trial HP threshold)
+local function tierAllowed(cfg, mode, tier, maxHp)
+	if mode == "Trial" and cfg then
+		-- "Switch when Max HP >" takes priority over "Switch only on Boss" if both are enabled
+		if cfg.hpAboveOn then
+			local minHp = tonumber(cfg.hpAbove) or 0
+			if minHp > 0 then
+				return (tonumber(maxHp) or 0) > minHp
+			end
+			return true
+		end
+		if cfg.bossOnly then
+			return tier == "Boss"
+		end
 	end
 	local set = TIER_MODES[mode] and cfg.switchTiers
 	if type(set) ~= "table" or next(set) == nil then
@@ -2674,30 +2685,32 @@ end
 local function targetTier()
 	local t = activeCombatTarget()
 	if t then
-		return t:GetAttribute("Difficult")
+		return t:GetAttribute("Difficult"), tonumber(t:GetAttribute("MaxHealth")) or tonumber(t:GetAttribute("Health")) or 0
 	end
-	return nil
+	return nil, 0
 end
--- category of the mob that dropped: nearest enemy part to the drop's Origin, else the last target
+-- category + MaxHealth of the mob that dropped: nearest enemy part to the drop's Origin, else the last target
 local function dropTier(info)
 	local origin = type(info) == "table" and info.Origin
 	local pos = typeof(origin) == "Vector3" and origin or typeof(origin) == "CFrame" and origin.Position or nil
 	local folder = pos and getEnemiesFolder()
 	if folder then
-		local best, bestD = nil, 25
+		local best, bestHp, bestD = nil, 0, 25
 		for _, e in ipairs(folder:GetChildren()) do
 			if e:IsA("BasePart") and e:GetAttribute("Difficult") then
 				local d = (e.Position - pos).Magnitude
 				if d < bestD then
-					best, bestD = e:GetAttribute("Difficult"), d
+					best = e:GetAttribute("Difficult")
+					bestHp = tonumber(e:GetAttribute("MaxHealth")) or tonumber(e:GetAttribute("Health")) or 0
+					bestD = d
 				end
 			end
 		end
 		if best then
-			return best
+			return best, bestHp
 		end
 	end
-	return lastTier
+	return lastTier, lastMaxHp
 end
 
 -- called by the drop collector; true = this module collects the drop itself (after the swap)
@@ -2709,8 +2722,9 @@ function Teams.onDrop(id, info)
 	if not swTeam then
 		return false
 	end
-	if not deathSwap and not tierAllowed(cfg, mode, dropTier(info)) then
-		return false -- this category keeps the base team
+	local dTier, dMaxHp = dropTier(info)
+	if not deathSwap and not tierAllowed(cfg, mode, dTier, dMaxHp) then
+		return false -- this category/HP keeps the base team
 	end
 	-- In HP% mode (1..99), if the switch team is already equipped, no need to hold the drop
 	if at > 0 and not deathSwap and teamIsEquipped(swTeam) then
@@ -2770,12 +2784,13 @@ task.spawn(function()
 			local at = switchAt(cfg)
 			local wantName = baseTeamFor(cfg)
 			local holding = false
-			local tier = targetTier()
+			local tier, maxHp = targetTier()
 			if pct then
 				lastTier = tier
+				lastMaxHp = maxHp
 			end
 			local curTarget = activeCombatTarget()
-			if cfg.switch and at > 0 and at < 100 and pct and pct <= at and tierAllowed(cfg, mode, tier) then
+			if cfg.switch and at > 0 and at < 100 and pct and pct <= at and tierAllowed(cfg, mode, tier, maxHp) then
 				wantName = cfg.switch
 				finishing = curTarget
 			end
@@ -4001,7 +4016,63 @@ local function modeTeamBlock(page, mode)
 			return cfg().bossOnly == true
 		end, function(v)
 			cfg().bossOnly = v
+			if v then
+				cfg().hpAboveOn = false
+			end
 		end)
+		toggle(page, "Switch when Max HP >", function()
+			return cfg().hpAboveOn == true
+		end, function(v)
+			cfg().hpAboveOn = v
+			if v then
+				cfg().bossOnly = false
+			end
+		end)
+		do
+			local r = row(page, 34)
+			boxify(r)
+			local lbl = rowLabel(r, "", 0.52)
+			lbl.RichText = true
+			local tb = make("TextBox", {
+				Size = UDim2.new(0.44, -8, 0, 24),
+				Position = UDim2.new(0.54, 0, 0.5, -12),
+				BackgroundColor3 = T.Bg,
+				BorderSizePixel = 0,
+				Font = Enum.Font.Code,
+				TextSize = 13,
+				TextColor3 = T.Text,
+				PlaceholderText = "ex: 3000000",
+				PlaceholderColor3 = T.Dim,
+				ClearTextOnFocus = false,
+				Text = "",
+				ZIndex = 4,
+				Parent = r,
+			}, { corner(4), stroke(T.Stroke, 1, 0) })
+			local function fmtHp(n)
+				n = tonumber(n) or 0
+				if n <= 0 then
+					return "0"
+				end
+				return (shortNumber(n):gsub("%.0([A-Za-z])$", "%1"))
+			end
+			local function refreshHpBox()
+				local v = tonumber(cfg().hpAbove) or 0
+				lbl.Text = '<font color="#9A8A8E">Min Max HP:</font> <font color="#FF2A3D">' .. fmtHp(v) .. "</font>"
+				if not tb:IsFocused() then
+					tb.Text = v > 0 and fmtHp(v) or ""
+				end
+			end
+			table.insert(connections, tb.FocusLost:Connect(function()
+				local raw = (tb.Text or ""):gsub("[,_%s]+", "")
+				local parsed = tonumber(raw) or parsePrice(raw)
+				if parsed and parsed >= 0 then
+					cfg().hpAbove = math.floor(parsed)
+				end
+				refreshHpBox()
+			end))
+			table.insert(refreshers, refreshHpBox)
+			refreshHpBox()
+		end
 	end
 end
 Teams.fighterName, Teams.teamMembers, Teams.dynamicList, Teams.listButton, Teams.modeTeamBlock = fighterName, teamMembers, dynamicList, listButton, modeTeamBlock

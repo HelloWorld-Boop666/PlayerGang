@@ -191,6 +191,10 @@ local S = {
 	antiAfk = true,
 	antiAfkBlocked = 0,
 
+	fastSnapTeam = true,
+	savedTeams = {}, -- ["Team 1"] = { uid1, uid2, ... }
+	modeTeams = { farm = "Current", boss = "Current", raid = "Current", tower = "Current" },
+
 	autoStatReroll = false,
 	statChampionUid = nil,
 	statLocked = {}, -- [statId] = true
@@ -213,6 +217,117 @@ local function applyMagnet()
 	if DropVisuals and DropVisuals.item then
 		DropVisuals.item.magnetRadius = S.magnetDrops and S.magnetRadius or DEFAULT_MAGNET_RADIUS
 	end
+end
+
+local TEAM_SLOTS = { "Team 1", "Team 2", "Team 3", "Team 4" }
+local snapMeta = { at = 0, target = nil }
+
+local function resolveModeTeamUids(modeKey)
+	local champs = Fusion.peek(DataService.Fusion.Champions) or {}
+	local slot = S.modeTeams and S.modeTeams[modeKey] or "Current"
+	local raw = (slot ~= "Current" and S.savedTeams and S.savedTeams[slot]) or nil
+	if type(raw) == "table" and #raw > 0 then
+		local valid = {}
+		for _, uid in ipairs(raw) do
+			if champs[uid] then
+				table.insert(valid, uid)
+			end
+		end
+		if #valid > 0 then
+			return valid
+		end
+	end
+	local cur = Fusion.peek(DataService.Fusion.EquippedChampions) or {}
+	return table.clone(cur)
+end
+
+local function teamMatchesEquipped(uids)
+	local eq = Fusion.peek(DataService.Fusion.EquippedChampions) or {}
+	if #eq ~= #uids then
+		return false
+	end
+	local set = {}
+	for _, u in ipairs(eq) do set[u] = true end
+	for _, u in ipairs(uids) do
+		if not set[u] then return false end
+	end
+	return true
+end
+
+local function ensureModeTeamEquipped(modeKey)
+	local slot = S.modeTeams and S.modeTeams[modeKey] or "Current"
+	if slot == "Current" then
+		return
+	end
+	if LocalPlayer:GetAttribute("OverworldCombatState") == "in" then
+		return
+	end
+	local uids = resolveModeTeamUids(modeKey)
+	if #uids == 0 or teamMatchesEquipped(uids) then
+		return
+	end
+	pcall(function()
+		Network.SetEquippedChampions:FireServer(uids)
+	end)
+	task.wait(0.35)
+end
+
+local function minChampionDist(rootPos)
+	local best = math.huge
+	for pack in World:query(Comp.Pack) do
+		if Packs.isPlayerSide(pack) then
+			for _, m in ipairs(Packs.members(pack)) do
+				local p = World:get(m, Comp.Position)
+				if p then
+					local d = flatDist(p, rootPos)
+					if d < best then best = d end
+				end
+			end
+		end
+	end
+	return best
+end
+
+local function snapTeamIfLagging(modeKey, target, rootPos)
+	if not S.fastSnapTeam then
+		return false
+	end
+	local now = os.clock()
+	if snapMeta.target == target or (now - snapMeta.at) < 3.0 then
+		return false
+	end
+	if LocalPlayer:GetAttribute("OverworldCombatState") == "in" then
+		return false
+	end
+	local cDist = minChampionDist(rootPos)
+	if cDist < 20 or cDist == math.huge then
+		return false
+	end
+	local uids = resolveModeTeamUids(modeKey)
+	if #uids == 0 then
+		return false
+	end
+	snapMeta.at = now
+	snapMeta.target = target
+	pcall(function()
+		Network.SetEquippedChampions:FireServer({})
+	end)
+	local t0 = os.clock()
+	while not stopped and os.clock() - t0 < 0.65 do
+		local eq = Fusion.peek(DataService.Fusion.EquippedChampions) or {}
+		if #eq == 0 then break end
+		task.wait(0.05)
+	end
+	pcall(function()
+		Network.SetEquippedChampions:FireServer(uids)
+	end)
+	local t1 = os.clock()
+	while not stopped and os.clock() - t1 < 0.65 do
+		local eq = Fusion.peek(DataService.Fusion.EquippedChampions) or {}
+		if #eq > 0 then break end
+		task.wait(0.05)
+	end
+	return true
 end
 
 local function equippedUids()
@@ -1036,6 +1151,10 @@ task.spawn(function()
 			local dist = flatDist(centroid, root.Position)
 			local fighting = isFighting(farm.target)
 
+			if not fighting then
+				ensureModeTeamEquipped("farm")
+			end
+
 			if fighting then
 				farm.wasFighting = true
 				if dist > CLOSE_RANGE then
@@ -1045,12 +1164,25 @@ task.spawn(function()
 					Walker.stop()
 					farm.walking = false
 				end
+				-- If we arrived next to the mob but champions are still trailing behind (not yet engaged), snap team!
+				if dist <= CLOSE_RANGE + 8 then
+					local okHF, focusInfo = pcall(HostileFocus.resolve)
+					if okHF and focusInfo and focusInfo.phase ~= "engaged" then
+						if snapTeamIfLagging("farm", farm.target, root.Position) then
+							engage(farm.target)
+							farm.orderedAt = os.clock()
+						end
+					end
+				end
 				S.farmStatus = string.format("Fighting %s (%.0f studs)", farm.label, dist)
 				return
 			end
 
 			if dist <= ORDER_RANGE then
-				if now - farm.orderedAt >= 2.5 then
+				if dist <= CLOSE_RANGE + 8 and snapTeamIfLagging("farm", farm.target, root.Position) then
+					engage(farm.target)
+					farm.orderedAt = os.clock()
+				elseif now - farm.orderedAt >= 2.5 then
 					if engage(farm.target) then
 						farm.orderedAt = now
 					end
@@ -1415,6 +1547,7 @@ task.spawn(function()
 			end
 
 			-- In the Overworld: travel to bossWorld if needed, warp to gate, and ChallengeBoss
+			ensureModeTeamEquipped("boss")
 			if next(bossState.openedChests) ~= nil then
 				table.clear(bossState.openedChests)
 			end
@@ -2741,6 +2874,7 @@ task.spawn(function()
 			end
 
 			-- In Overworld / City: ensure we are in Champion City & in a lobby, then choose raid + tier + ready
+			ensureModeTeamEquipped("raid")
 			if next(bossState.openedChests) ~= nil then
 				table.clear(bossState.openedChests)
 			end
@@ -3046,6 +3180,7 @@ task.spawn(function()
 			end
 
 			-- In Overworld / City: warp to Tower (Champion City) and call Tower_Start
+			ensureModeTeamEquipped("tower")
 			if next(bossState.openedChests) ~= nil then
 				table.clear(bossState.openedChests)
 			end
@@ -3118,7 +3253,7 @@ local T = {
 
 local HttpService = game:GetService("HttpService")
 local CONFIG_FILE = "ACX_hub_config.json"
-Settings = { hideKey = "RightShift", autoQuest = false, questWorld = "pirate", questLine = "All", questMoveType = "Walk", bossFarm = false, bossOneShot = false, bossWorld = "alien", bossMoveType = "Walk", oneShotRun = false, runWorld = "pirate", selectedRun = "pirate_lieutenant", runMoveType = "Walk", magnetDrops = false, magnetRadius = 120, raidOneShot = false, raidLoop = false, raidBase = "marines", raidTier = 0, raidMoveType = "Walk", autoTower = false, towerAutoRetry = false, towerId = "infinite", towerMoveType = "Walk", antiAfk = true } -- LeftShift is the game's Sprint
+Settings = { hideKey = "RightShift", autoQuest = false, questWorld = "pirate", questLine = "All", questMoveType = "Walk", bossFarm = false, bossOneShot = false, bossWorld = "alien", bossMoveType = "Walk", oneShotRun = false, runWorld = "pirate", selectedRun = "pirate_lieutenant", runMoveType = "Walk", magnetDrops = false, magnetRadius = 120, raidOneShot = false, raidLoop = false, raidBase = "marines", raidTier = 0, raidMoveType = "Walk", autoTower = false, towerAutoRetry = false, towerId = "infinite", towerMoveType = "Walk", antiAfk = true, fastSnapTeam = true, savedTeams = {}, modeTeams = { farm = "Current", boss = "Current", raid = "Current", tower = "Current" } } -- LeftShift is the game's Sprint
 
 pcall(function()
 	if isfile and isfile(CONFIG_FILE) then
@@ -3167,6 +3302,17 @@ if Settings.towerMoveType == "Walk" or Settings.towerMoveType == "Tween Teleport
 end
 if type(Settings.antiAfk) == "boolean" then
 	S.antiAfk = Settings.antiAfk
+end
+if type(Settings.fastSnapTeam) == "boolean" then
+	S.fastSnapTeam = Settings.fastSnapTeam
+end
+if type(Settings.savedTeams) == "table" then
+	S.savedTeams = Settings.savedTeams
+end
+if type(Settings.modeTeams) == "table" then
+	for k, v in pairs(Settings.modeTeams) do
+		S.modeTeams[k] = v
+	end
 end
 
 -- Anti-AFK (3 layers):
@@ -4090,6 +4236,59 @@ end, function()
 	return items
 end, nil, true)
 
+local function modeTeamDropdown(page, labelPrefix, modeKey)
+	dropList(page, function()
+		return labelPrefix .. ': <font color="#FF2A3D">' .. tostring(S.modeTeams[modeKey] or "Current") .. "</font>"
+	end, function()
+		local items = {
+			{
+				text = "Current",
+				right = "equipped now",
+				isOn = function()
+					return (S.modeTeams[modeKey] or "Current") == "Current"
+				end,
+				onClick = function()
+					S.modeTeams[modeKey] = "Current"
+					Settings.modeTeams = S.modeTeams
+					saveSettings()
+				end,
+			},
+		}
+		for _, slot in ipairs(TEAM_SLOTS) do
+			local saved = S.savedTeams[slot]
+			local cnt = type(saved) == "table" and #saved or 0
+			table.insert(items, {
+				text = cnt > 0 and slot or ('<font color="#6E6A6E">' .. slot .. "</font>"),
+				right = cnt > 0 and (tostring(cnt) .. " champs") or "(empty)",
+				isOn = function()
+					return S.modeTeams[modeKey] == slot
+				end,
+				onClick = function()
+					S.modeTeams[modeKey] = slot
+					Settings.modeTeams = S.modeTeams
+					saveSettings()
+				end,
+			})
+		end
+		return items
+	end, function()
+		local parts = { tostring(S.modeTeams[modeKey] or "Current") }
+		for _, slot in ipairs(TEAM_SLOTS) do
+			local saved = S.savedTeams[slot]
+			table.insert(parts, tostring(type(saved) == "table" and #saved or 0))
+		end
+		return table.concat(parts, ":")
+	end, true)
+end
+
+toggle(farmPage, "Fast Snap Team (unequip/equip on arrival)", function()
+	return S.fastSnapTeam
+end, function(v)
+	S.fastSnapTeam = v
+	Settings.fastSnapTeam = v
+	saveSettings()
+end)
+modeTeamDropdown(farmPage, "Team Farm", "farm")
 info(farmPage, function()
 	return string.format("FARM :: %s", S.farmStatus)
 end)
@@ -4233,6 +4432,7 @@ end, function()
 	end
 	return items
 end, nil, true)
+modeTeamDropdown(farmPage, "Boss Team", "boss")
 info(farmPage, function()
 	return string.format("BOSS :: %s  |  kills %d", S.bossStatus, S.bossKills)
 end)
@@ -4762,6 +4962,7 @@ end, function()
 	return items
 end, nil, true)
 
+modeTeamDropdown(modesPage, "Raid Team", "raid")
 info(modesPage, function()
 	return string.format("RAID :: %s  |  clears %d", S.raidStatus, S.raidClears)
 end)
@@ -4856,6 +5057,7 @@ end, function()
 	return items
 end, nil, true)
 
+modeTeamDropdown(modesPage, "Tower Team", "tower")
 info(modesPage, function()
 	local stats = Fusion.peek(DataService.Fusion.Stats) or {}
 	local bestF = tonumber(stats.HighestTowerFloor) or 0
@@ -5652,6 +5854,29 @@ info(miscPage, function()
 	for _ in pairs(disabledAfkConns) do n += 1 end
 	return string.format("ANTI-AFK :: %s  |  game AFK hooks blocked: %d  |  kicks prevented: %d", S.antiAfk and "ON" or "Off", n, S.antiAfkBlocked)
 end)
+
+section(miscPage, "Teams")
+for _, slot in ipairs(TEAM_SLOTS) do
+	actionButton(miscPage, function()
+		local saved = S.savedTeams[slot]
+		local cnt = type(saved) == "table" and #saved or 0
+		return string.format('Save Current → <font color="#FF2A3D">%s</font> (%d saved)', slot, cnt)
+	end, function()
+		local cur = Fusion.peek(DataService.Fusion.EquippedChampions) or {}
+		if #cur == 0 then
+			if showTopBanner then
+				showTopBanner("No Champions Equipped", "Equip champions before saving " .. slot .. ".")
+			end
+			return
+		end
+		S.savedTeams[slot] = table.clone(cur)
+		Settings.savedTeams = S.savedTeams
+		saveSettings()
+		if showTopBanner then
+			showTopBanner("Team Saved", string.format("Saved %d champion(s) to %s.", #cur, slot))
+		end
+	end)
+end
 
 -- Config
 local configPage = newPage("Config", 6)

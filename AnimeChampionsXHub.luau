@@ -279,7 +279,8 @@ local function maxChampionDist(rootPos)
 			for _, m in ipairs(Packs.members(pack)) do
 				local p = World:get(m, Comp.Position)
 				if p then
-					local d = flatDist(p, rootPos)
+					local dx, dz = p.X - rootPos.X, p.Z - rootPos.Z
+					local d = math.sqrt(dx * dx + dz * dz)
 					if d > worst then worst = d end
 				end
 			end
@@ -293,7 +294,7 @@ local function snapTeamIfLagging(modeKey, target, rootPos)
 		return false
 	end
 	local now = os.clock()
-	if snapMeta.target == target or (now - snapMeta.at) < 2.0 then
+	if snapMeta.target == target or (now - snapMeta.at) < 1.0 then
 		return false
 	end
 	if LocalPlayer:GetAttribute("OverworldCombatState") == "in" then
@@ -313,19 +314,19 @@ local function snapTeamIfLagging(modeKey, target, rootPos)
 		Network.SetEquippedChampions:FireServer({})
 	end)
 	local t0 = os.clock()
-	while not stopped and os.clock() - t0 < 0.65 do
+	while not stopped and os.clock() - t0 < 0.6 do
 		local eq = Fusion.peek(DataService.Fusion.EquippedChampions) or {}
 		if #eq == 0 then break end
-		task.wait(0.05)
+		task.wait(0.03)
 	end
 	pcall(function()
 		Network.SetEquippedChampions:FireServer(uids)
 	end)
 	local t1 = os.clock()
-	while not stopped and os.clock() - t1 < 0.65 do
+	while not stopped and os.clock() - t1 < 0.6 do
 		local eq = Fusion.peek(DataService.Fusion.EquippedChampions) or {}
 		if #eq > 0 then break end
-		task.wait(0.05)
+		task.wait(0.03)
 	end
 	return true
 end
@@ -1190,12 +1191,12 @@ task.spawn(function()
 					if snapTeamIfLagging("farm", farm.target, root.Position) then
 						engage(farm.target)
 						farm.orderedAt = os.clock()
-					elseif now - farm.orderedAt >= 2.0 then
+					elseif now - farm.orderedAt >= 0.8 then
 						if engage(farm.target) then
 							farm.orderedAt = now
 						end
 					end
-				elseif not waitToSnap and now - farm.orderedAt >= 2.5 then
+				elseif not waitToSnap and now - farm.orderedAt >= 0.8 then
 					if engage(farm.target) then
 						farm.orderedAt = now
 					end
@@ -1213,7 +1214,7 @@ task.spawn(function()
 		if not ok then
 			S.farmStatus = "Error: " .. tostring(err):sub(1, 80)
 		end
-		task.wait(0.2)
+		task.wait(0.08)
 	end
 end)
 

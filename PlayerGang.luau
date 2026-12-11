@@ -101,6 +101,7 @@ local S = {
 	mobVariants = {}, -- [Common|Giant|Golden|Tiny|Enchanted] = true; empty = any
 	tiers = {}, -- [tier] = true; empty = any
 	autoCollect = false,
+	prioritizeEnchanted = false,
 	autoStar = false,
 	starAttack = false,
 	autoTrial = false,
@@ -172,6 +173,10 @@ local function isDead(enemy)
 end
 
 local function scoreEnemy(mode, enemy, distance)
+	-- Enchanted Hunt: Enchanted mobs ALWAYS beat everything (even Bosses in BossFirst / Strongest)
+	if S.prioritizeEnchanted and not trialFarming() and S.modeOverride ~= "Quest" and enemy:GetAttribute("Enchanted") then
+		return -1e15 + distance
+	end
 	-- rank by MaxHealth (fixed per mob), not current Health: a mob we already hurt must not drop
 	-- out of "Strongest" (or into "Weakest") just because we damaged it
 	local maxHp = tonumber(enemy:GetAttribute("MaxHealth")) or tonumber(enemy:GetAttribute("Health"))
@@ -294,6 +299,9 @@ local function passesFilters(enemy)
 		end
 		local want = S.questEnemy and S.questEnemy:gsub("%s", ""):lower()
 		return want ~= nil and (tostring(enemy:GetAttribute("EnemyName")):gsub("%s", ""):lower()) == want
+	end
+	if S.prioritizeEnchanted and enemy:GetAttribute("Enchanted") then
+		return true -- never miss an Enchanted mob regardless of Mobs / Mob type filters
 	end
 	if next(S.selectedMobs) and not S.selectedMobs[tostring(enemy:GetAttribute("EnemyName"))] then
 		return false
@@ -1286,11 +1294,31 @@ local function farmLoop()
 		-- fight: react on the frame the mob dies
 		S.status = (starMode and "At Star, attacking " or "Attacking ") .. name
 		local lastHp = tonumber(target:GetAttribute("Health"))
+		local lastEnchCheck = os.clock()
 		started = os.clock()
 		while (S.farm or (starMode and S.starAttack)) and not stopped and not isDead(target) do
 			if S._filterVer ~= myFilterVer or not (if starMode then passesStarFilters(target) else passesFilters(target)) then
 				S.target = nil
 				break -- filter or priority changed: retarget immediately
+			end
+			-- Enchanted Hunt: drop current non-Enchanted target (even a Boss) the instant an Enchanted mob spawns
+			if S.prioritizeEnchanted and not starMode and not roomStand and not trialFarming() and S.modeOverride ~= "Quest"
+				and not target:GetAttribute("Enchanted") and os.clock() - lastEnchCheck >= 0.5 then
+				lastEnchCheck = os.clock()
+				local ef = getEnemiesFolder()
+				if ef then
+					local foundEnch = false
+					for _, e in ipairs(ef:GetChildren()) do
+						if e:IsA("BasePart") and e:GetAttribute("Enchanted") and e:GetAttribute("ID") and not e:GetAttribute("Died") and not unreachable[e] then
+							foundEnch = true
+							break
+						end
+					end
+					if foundEnch then
+						S.target = nil
+						break
+					end
+				end
 			end
 			if starMode and S.starWorld ~= "Current" and Core.Data.Map ~= S.starWorld then
 				break -- Star world changed while fighting: go portal now
@@ -3946,6 +3974,12 @@ toggle(farmPage, "Auto collect drops", function()
 end, function(v)
 	SNAPSHOT_KEYS.set("autoCollect", v)
 end)
+toggle(farmPage, "Enchanted Hunt (top priority over Boss)", function()
+	return S.prioritizeEnchanted
+end, function(v)
+	S.prioritizeEnchanted = v
+	S._bumpFilters()
+end)
 local dropInfo = info(farmPage, 24)
 
 section(farmPage, "Trial")
@@ -5763,7 +5797,7 @@ end
 -- executor state). Saved to Workspace/ephs_hub_config.json; Madium AutoExecute reloads the hub.
 ------------------------------------------------------------------------------
 local CONFIG_FILE = "ephs_hub_config.json"
-local SAVE_KEYS = { "farm", "moveMode", "tweenSpeedIndex", "targetMode", "autoCollect", "autoStar", "starAttack",
+local SAVE_KEYS = { "farm", "moveMode", "tweenSpeedIndex", "targetMode", "autoCollect", "prioritizeEnchanted", "autoStar", "starAttack",
 	"starMulti", "starIntervalIndex", "antiAfk", "autoTrial", "trialTarget", "trialMoveMode", "trialLeaveRoom", "autoQuest", "questMoveMode", "shadowBoost",
 	"autoPassive", "passiveShadow", "passiveTargets", "passiveMoveMode", "modeOrder", "starWorld", "teams", "modeTeams", "incubatorMoveMode", "passiveTeam", "mobVariants",
 	"potionPity", "potionPityAt", "potionPityItem", "potionPityTier", "walkSpeedOn", "walkSpeed",

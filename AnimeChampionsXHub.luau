@@ -126,6 +126,7 @@ local S = {
 	radiusKills = 0,
 
 	bossFarm = false,
+	bossOneShot = false,
 	bossWorld = "alien",
 	bossMoveType = "Walk", -- Walk | Tween Teleport
 	bossStatus = "Off",
@@ -230,7 +231,7 @@ task.spawn(function()
 		-- (suppressed only during basic_attack_kill quests like ninja_fire_missions_2)
 		local inRun = ReplicatedStorage:FindFirstChild("GamemodeState") ~= nil
 		local questWantsUlt = S.autoQuest and not (questState and questState.suppressUlt)
-		local farmFight = (S.autoFarm or S.farmRadius or S.bossFarm or questWantsUlt or S.oneShotRun or S.raidOneShot or S.raidLoop) and (inRun or LocalPlayer:GetAttribute("OverworldCombatState") == "in")
+		local farmFight = (S.autoFarm or S.farmRadius or S.bossFarm or S.bossOneShot or questWantsUlt or S.oneShotRun or S.raidOneShot or S.raidLoop or S.autoTower) and (inRun or LocalPlayer:GetAttribute("OverworldCombatState") == "in")
 		if S.autoUlt or farmFight then
 			local roster = equippedUids()
 			local readyCount = 0
@@ -1250,10 +1251,10 @@ end
 pcall(function()
 	if Network.ResourcesGet_Show and Network.ResourcesGet_Dismissed then
 		table.insert(connections, Network.ResourcesGet_Show.OnClientEvent:Connect(function(_, opts)
-			if not stopped and (S.bossFarm or S.autoQuest) then
+			if not stopped and (S.bossFarm or S.bossOneShot or S.autoQuest) then
 				local popupId = type(opts) == "table" and opts.id or nil
 				task.delay(0.4, function()
-					if not stopped and (S.bossFarm or S.autoQuest) then
+					if not stopped and (S.bossFarm or S.bossOneShot or S.autoQuest) then
 						pcall(function()
 							Network.ResourcesGet_Dismissed:FireServer(popupId)
 						end)
@@ -1268,7 +1269,8 @@ task.spawn(function()
 	local runHadBoss = false
 	while not stopped do
 		local ok, err = pcall(function()
-			if not S.bossFarm then
+			local bossActive = S.bossFarm or S.bossOneShot
+			if not bossActive then
 				if bossState.walking then
 					Walker.stop()
 					bossState.walking = false
@@ -1384,7 +1386,13 @@ task.spawn(function()
 						S.bossKills += 1
 						runHadBoss = false
 					end
-					S.bossStatus = label .. " cleared! Voting Return..."
+					if S.bossOneShot and not S.bossFarm then
+						Settings.bossOneShot = false
+						saveSettings()
+						S.bossStatus = label .. " cleared! Returning (1x done)..."
+					else
+						S.bossStatus = label .. " cleared! Voting Return..."
+					end
 					pcall(function()
 						Network.MatchResults_SetVote:FireServer("lobby", 1)
 					end)
@@ -1417,11 +1425,11 @@ task.spawn(function()
 			if not Fusion.peek(HubWarpService.Busy) then
 				pcall(HubWarpService.Warp, "gate:" .. targetWorld)
 				local wEnd = os.clock() + 8
-				while not stopped and S.bossFarm and Fusion.peek(HubWarpService.Busy) and os.clock() < wEnd do
+				while not stopped and (S.bossFarm or S.bossOneShot) and Fusion.peek(HubWarpService.Busy) and os.clock() < wEnd do
 					task.wait(0.25)
 				end
 			end
-			if S.bossFarm and not stopped then
+			if (S.bossFarm or S.bossOneShot) and not stopped then
 				S.bossStatus = "Challenging " .. targetWorld .. " Boss..."
 				local okB, resB = pcall(function()
 					return Network.ChallengeBoss:InvokeServer(targetWorld)
@@ -2989,7 +2997,7 @@ local T = {
 
 local HttpService = game:GetService("HttpService")
 local CONFIG_FILE = "ACX_hub_config.json"
-Settings = { hideKey = "RightShift", autoQuest = false, questWorld = "pirate", questLine = "All", questMoveType = "Walk", bossFarm = false, bossWorld = "alien", bossMoveType = "Walk", oneShotRun = false, runWorld = "pirate", selectedRun = "pirate_lieutenant", runMoveType = "Walk", magnetDrops = false, magnetRadius = 120, raidOneShot = false, raidLoop = false, raidBase = "marines", raidTier = 0, raidMoveType = "Walk", autoTower = false, towerAutoRetry = false, towerId = "infinite", towerMoveType = "Walk", antiAfk = true } -- LeftShift is the game's Sprint
+Settings = { hideKey = "RightShift", autoQuest = false, questWorld = "pirate", questLine = "All", questMoveType = "Walk", bossFarm = false, bossOneShot = false, bossWorld = "alien", bossMoveType = "Walk", oneShotRun = false, runWorld = "pirate", selectedRun = "pirate_lieutenant", runMoveType = "Walk", magnetDrops = false, magnetRadius = 120, raidOneShot = false, raidLoop = false, raidBase = "marines", raidTier = 0, raidMoveType = "Walk", autoTower = false, towerAutoRetry = false, towerId = "infinite", towerMoveType = "Walk", antiAfk = true } -- LeftShift is the game's Sprint
 
 pcall(function()
 	if isfile and isfile(CONFIG_FILE) then
@@ -3022,6 +3030,8 @@ elseif Settings.oneShotRun then
 	S.oneShotRun = true
 elseif Settings.bossFarm then
 	S.bossFarm = true
+elseif Settings.bossOneShot then
+	S.bossOneShot = true
 elseif Settings.autoQuest then
 	S.autoQuest = true
 end
@@ -3555,6 +3565,39 @@ local function toggle(page, text, get, set)
 	return r
 end
 
+local function actionButton(page, getText, onClick)
+	local r = row(page, 34)
+	local s = boxify(r)
+	local btn = make("TextButton", {
+		Size = UDim2.fromScale(1, 1),
+		BackgroundTransparency = 1,
+		Font = Enum.Font.GothamBold,
+		TextSize = 14,
+		TextColor3 = T.Text,
+		RichText = true,
+		Text = "",
+		AutoButtonColor = false,
+		ZIndex = 4,
+		Parent = r,
+	})
+	local function refresh()
+		btn.Text = type(getText) == "function" and getText() or tostring(getText)
+	end
+	table.insert(connections, btn.MouseEnter:Connect(function()
+		s.Color = T.Accent
+	end))
+	table.insert(connections, btn.MouseLeave:Connect(function()
+		s.Color = T.Stroke
+	end))
+	table.insert(connections, btn.MouseButton1Click:Connect(function()
+		pcall(onClick)
+		refresh()
+	end))
+	table.insert(refreshers, refresh)
+	refresh()
+	return r, btn
+end
+
 -- click-to-open list. getItems() returns { {text, right, isOn(), onClick()} }.
 -- rebuildKey() changes -> the list is rebuilt (e.g. another world). closeOnPick for single choice.
 local function dropList(page, getHeader, getItems, rebuildKey, closeOnPick)
@@ -3983,12 +4026,54 @@ end, function(v)
 	S.bossFarm = v
 	Settings.bossFarm = v
 	if v then
+		S.bossOneShot = false
+		Settings.bossOneShot = false
 		S.autoFarm = false
 		S.farmRadius = false
 		S.autoQuest = false
+		S.oneShotRun = false
+		S.raidOneShot = false
+		S.raidLoop = false
+		S.autoTower = false
 		Settings.autoQuest = false
+		Settings.oneShotRun = false
+		Settings.raidOneShot = false
+		Settings.raidLoop = false
+		Settings.autoTower = false
 		pcall(Walker.stop)
 	end
+	saveSettings()
+end)
+actionButton(farmPage, function()
+	if S.bossOneShot then
+		return '<font color="#FF2A3D">▶ Running Boss 1x (' .. tostring(S.bossWorld) .. ") — click to cancel</font>"
+	end
+	return 'Kill Boss Once (<font color="#FF2A3D">' .. tostring(S.bossWorld) .. "</font>)"
+end, function()
+	if S.bossOneShot then
+		S.bossOneShot = false
+		Settings.bossOneShot = false
+		pcall(Walker.stop)
+		saveSettings()
+		return
+	end
+	S.bossOneShot = true
+	Settings.bossOneShot = true
+	S.bossFarm = false
+	S.autoFarm = false
+	S.farmRadius = false
+	S.autoQuest = false
+	S.oneShotRun = false
+	S.raidOneShot = false
+	S.raidLoop = false
+	S.autoTower = false
+	Settings.bossFarm = false
+	Settings.autoQuest = false
+	Settings.oneShotRun = false
+	Settings.raidOneShot = false
+	Settings.raidLoop = false
+	Settings.autoTower = false
+	pcall(Walker.stop)
 	saveSettings()
 end)
 dropList(farmPage, function()
@@ -5506,6 +5591,7 @@ function api.Destroy()
 	S.autoFarm = false
 	S.farmRadius = false
 	S.bossFarm = false
+	S.bossOneShot = false
 	S.autoQuest = false
 	S.oneShotRun = false
 	S.autoStar = false

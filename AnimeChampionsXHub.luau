@@ -190,6 +190,7 @@ local S = {
 
 	antiAfk = true,
 	antiAfkBlocked = 0,
+	afkRenderOff = false,
 
 	savedTeams = {}, -- ["Team 1"] = { uid1, uid2, ... }
 	modeTeams = { farm = "Current", boss = "Current", raid = "Current", tower = "Current" },
@@ -5767,6 +5768,14 @@ end, function(v)
 	applyAntiAfk()
 	saveSettings()
 end)
+toggle(miscPage, "AFK Mode (3D Render Off — saves GPU)", function()
+	return S.afkRenderOff
+end, function(v)
+	S.afkRenderOff = v
+	pcall(function()
+		RunService:Set3dRenderingEnabled(not v)
+	end)
+end)
 info(miscPage, function()
 	local n = 0
 	for _ in pairs(disabledAfkConns) do n += 1 end
@@ -5867,6 +5876,10 @@ function api.Destroy()
 	S.autoTower = false
 	S.magnetDrops = false
 	S.antiAfk = false
+	S.afkRenderOff = false
+	pcall(function()
+		RunService:Set3dRenderingEnabled(true)
+	end)
 	pcall(applyAntiAfk)
 	pcall(applyMagnet)
 	pcall(Walker.stop)

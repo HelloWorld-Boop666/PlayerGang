@@ -134,6 +134,7 @@ local S = {
 	starMulti = true,
 	starIntervalIndex = 2,
 	antiAfk = true, -- resets the game's own idle counter so its Auto Rejoin (900 s) never wipes the hub
+	afkRenderOff = false,
 	hideKey = CONFIG.ToggleKey,
 	bindingKey = false,
 	target = nil,
@@ -5717,6 +5718,14 @@ toggle(miscPage, "Anti AFK", function()
 end, function(v)
 	S.antiAfk = v
 end)
+toggle(miscPage, "AFK Mode (3D Render Off — saves GPU)", function()
+	return S.afkRenderOff
+end, function(v)
+	S.afkRenderOff = v
+	pcall(function()
+		RunService:Set3dRenderingEnabled(not v)
+	end)
+end)
 local miscInfo = info(miscPage, 24)
 section(miscPage, "Hub")
 button(miscPage, "Unload hub", function()
@@ -5891,7 +5900,10 @@ local function stop()
 	end
 	stopped = true
 	getgenv().EPHS_CollectGate = nil -- the namecall hook stays installed but passes everything through
-	S.farm, S.autoStar, S.autoCollect, S.antiAfk, S.autoTrial = false, false, false, false, false
+	S.farm, S.autoStar, S.autoCollect, S.antiAfk, S.autoTrial, S.afkRenderOff = false, false, false, false, false, false
+	pcall(function()
+		RunService:Set3dRenderingEnabled(true)
+	end)
 	cancelMovement()
 	for _, c in ipairs(connections) do
 		c:Disconnect()

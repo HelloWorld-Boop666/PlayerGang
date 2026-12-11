@@ -199,6 +199,8 @@ local S = {
 	statStatus = "Off",
 }
 
+local Settings, saveSettings, showTopBanner
+
 -- the game's own order range (CombatConfig.ATTACK_ORDER.MAX_DISTANCE = 120, flat XZ distance
 -- from the character to the pack centroid). The hub orders at 110 and keeps walking up to 25 studs
 -- so the champions stay close and start hitting faster.
@@ -2273,8 +2275,6 @@ end)
 -- One-Shot Run / Mission: enters the chosen mission/raid ONCE (no loop), fights all packs,
 -- opens any chest, disables itself in ACX_hub_config.json, and votes Return ("lobby").
 ---------------------------------------------------------------------------------------------------
-
-local Settings, saveSettings, showTopBanner
 
 local runState = { target = nil, orderedAt = 0, walking = false, clearedAt = 0 }
 

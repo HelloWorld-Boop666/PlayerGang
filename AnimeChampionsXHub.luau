@@ -77,6 +77,7 @@ local QuestItems = require(ReplicatedStorage.Shared:WaitForChild("QuestItems"))
 local TraitDefs = require(ReplicatedStorage.Shared:WaitForChild("TraitDefs"))
 local RarityConfig = require(ReplicatedStorage.Config:WaitForChild("RarityConfig"))
 local ChampionRules = require(ReplicatedStorage.Shared:WaitForChild("ChampionRules"))
+local StatRolls = require(ReplicatedStorage.Shared:WaitForChild("StatRolls"))
 local DropVisuals
 pcall(function()
 	DropVisuals = require(ReplicatedStorage.Client:WaitForChild("drops"):WaitForChild("DropVisuals"))
@@ -157,6 +158,13 @@ local S = {
 	ascendRunning = false,
 	ascendCount = 0,
 	ascendStatus = "Idle",
+
+	autoStatReroll = false,
+	statChampionUid = nil,
+	statLocked = {}, -- [statId] = true
+	targetStatGrades = {}, -- [gradeId] = true
+	statRollsCount = 0,
+	statStatus = "Off",
 }
 
 -- the game's own order range (CombatConfig.ATTACK_ORDER.MAX_DISTANCE = 120, flat XZ distance
@@ -3749,6 +3757,7 @@ info(traitPage, function()
 	return string.format("rolls %d  |  last: %s  |  tokens: %d", S.traitRolls, tostring(S.lastRolledTrait), items[cur] or 0)
 end)
 
+local showTopBanner
 local runAscensionAll
 section(traitPage, "Auto Ascension")
 toggle(traitPage, "Ascension All (warp & ascend all eligible)", function()
@@ -3765,8 +3774,213 @@ info(traitPage, function()
 	return string.format("ASCEND :: %s  |  total %d", S.ascendStatus, S.ascendCount)
 end)
 
--- Top-center visual banner notification (used by Auto Ascension when nothing is left to ascend)
-local showTopBanner
+-- [03] Stat Reroll
+section(traitPage, "Stat Reroll")
+toggle(traitPage, "Auto Stat Reroll", function()
+	return S.autoStatReroll
+end, function(v)
+	S.autoStatReroll = v
+	if not v then
+		S.statStatus = "Off"
+	end
+end)
+
+dropList(traitPage, function()
+	return 'Stat Champion: <font color="#FF2A3D">' .. traitChampLabel(S.statChampionUid) .. "</font>"
+end, function()
+	local champs = Fusion.peek(DataService.Fusion.Champions) or {}
+	local eqMap = {}
+	for i, u in ipairs(equippedUids()) do
+		eqMap[u] = i
+	end
+	local list = {}
+	for uid, c in pairs(champs) do
+		if type(c) == "table" then
+			local def = CharacterDefs.get and CharacterDefs.get(c.id)
+			local name = def and def.displayName or tostring(c.id)
+			local sr = type(c.stat_rolls) == "table" and c.stat_rolls or {}
+			local summary = string.format(
+				"%s/%s/%s",
+				(sr.strength and sr.strength.grade) or "-",
+				(sr.spirit and sr.spirit.grade) or "-",
+				(sr.vitality and sr.vitality.grade) or "-"
+			)
+			table.insert(list, {
+				uid = uid,
+				eq = eqMap[uid] or 999,
+				lvl = c.level or 1,
+				name = name,
+				shiny = c.shiny == true,
+				summary = summary,
+			})
+		end
+	end
+	table.sort(list, function(a, b)
+		if a.eq ~= b.eq then return a.eq < b.eq end
+		if a.lvl ~= b.lvl then return a.lvl > b.lvl end
+		return a.name < b.name
+	end)
+	local items = {}
+	for _, e in ipairs(list) do
+		local prefix = e.eq < 999 and "[EQ] " or ""
+		local shinyTag = e.shiny and " ★" or ""
+		table.insert(items, {
+			text = string.format("%s%s%s Lv.%d", prefix, e.name, shinyTag, e.lvl),
+			right = e.summary,
+			isOn = function()
+				return S.statChampionUid == e.uid
+			end,
+			onClick = function()
+				S.statChampionUid = e.uid
+				table.clear(S.statLocked)
+			end,
+		})
+	end
+	return items
+end, function()
+	local champs = Fusion.peek(DataService.Fusion.Champions) or {}
+	local n = 0
+	for _ in pairs(champs) do n += 1 end
+	return tostring(n) .. ":" .. tostring(S.statRollsCount)
+end, true)
+
+-- Target stat grades ordered highest -> lowest (SSS, SS, S, A, B, C, D, F)
+local allStatGrades = {}
+do
+	local raw = StatRolls.grades() or {}
+	for i = #raw, 1, -1 do
+		table.insert(allStatGrades, raw[i])
+	end
+end
+
+dropList(traitPage, function()
+	local picked = {}
+	for _, g in ipairs(allStatGrades) do
+		if S.targetStatGrades[g.id] then
+			table.insert(picked, g.id)
+		end
+	end
+	local txt = #picked == 0 and "None selected" or table.concat(picked, ", ")
+	return 'Target Stat Grades: <font color="#FF2A3D">' .. txt .. "</font>"
+end, function()
+	local items = {}
+	for _, g in ipairs(allStatGrades) do
+		local pct = string.format("+%d-%d%%", math.round((g.minBonus or 0) * 100), math.round((g.maxBonus or 0) * 100))
+		table.insert(items, {
+			text = "Grade " .. tostring(g.id),
+			right = pct,
+			isOn = function()
+				return S.targetStatGrades[g.id] == true
+			end,
+			onClick = function()
+				S.targetStatGrades[g.id] = not S.targetStatGrades[g.id] or nil
+			end,
+		})
+	end
+	return items
+end, nil, false)
+
+-- 3 stacked clickable stat rows (Strength, Spirit, Vitality) with lock toggle
+local function lockedCount()
+	local n = 0
+	for _, v in pairs(S.statLocked) do
+		if v then n += 1 end
+	end
+	return n
+end
+
+local function statLockCost(n)
+	local okC, c = pcall(StatRolls.getRerollCost, n)
+	if okC and type(c) == "table" then
+		return c.stat_lock or n
+	end
+	return n
+end
+
+local STAT_LIST = StatRolls.stats() or {
+	{ id = "strength", displayName = "Strength" },
+	{ id = "spirit", displayName = "Spirit" },
+	{ id = "vitality", displayName = "Vitality" },
+}
+
+for _, stDef in ipairs(STAT_LIST) do
+	local statId = stDef.id
+	local statName = stDef.displayName or statId
+	local r = row(traitPage, 34)
+	boxify(r)
+	local btn = make("TextButton", {
+		Size = UDim2.fromScale(1, 1),
+		BackgroundTransparency = 1,
+		Text = "",
+		ZIndex = 5,
+		Parent = r,
+	})
+	local leftLbl = make("TextLabel", {
+		Size = UDim2.new(0.68, -12, 1, 0),
+		Position = UDim2.fromOffset(12, 0),
+		BackgroundTransparency = 1,
+		Font = Enum.Font.GothamMedium,
+		TextSize = 14,
+		TextXAlignment = Enum.TextXAlignment.Left,
+		TextColor3 = T.Text,
+		RichText = true,
+		ZIndex = 4,
+		Parent = r,
+	})
+	local rightLbl = make("TextLabel", {
+		Size = UDim2.new(0.32, -12, 1, 0),
+		Position = UDim2.new(0.68, 0, 0, 0),
+		BackgroundTransparency = 1,
+		Font = Enum.Font.GothamBold,
+		TextSize = 13,
+		TextXAlignment = Enum.TextXAlignment.Right,
+		TextColor3 = T.Dim,
+		ZIndex = 4,
+		Parent = r,
+	})
+	local function refreshStatRow()
+		local champs = Fusion.peek(DataService.Fusion.Champions) or {}
+		local c = S.statChampionUid and champs[S.statChampionUid] or nil
+		local roll = c and type(c.stat_rolls) == "table" and c.stat_rolls[statId] or nil
+		local grade = roll and tostring(roll.grade) or "-"
+		local bonus = roll and roll.bonus and string.format("+%d%%", math.round(roll.bonus * 100)) or ""
+		local isLocked = S.statLocked[statId] == true
+		local gradeColor = S.targetStatGrades[grade] and "#4DFF88" or "#FF2A3D"
+		leftLbl.Text = string.format('%s:  <font color="%s"><b>%s</b></font> %s', statName, gradeColor, grade, bonus)
+		rightLbl.Text = isLocked and "LOCKED" or "UNLOCKED"
+		rightLbl.TextColor3 = isLocked and Color3.fromRGB(255, 215, 70) or T.Dim
+	end
+	table.insert(connections, btn.MouseButton1Click:Connect(function()
+		if S.statLocked[statId] then
+			S.statLocked[statId] = nil
+			refreshStatRow()
+			return
+		end
+		local curLocks = lockedCount()
+		if curLocks >= #STAT_LIST - 1 then
+			showTopBanner("Cannot Lock All 3", "At least 1 stat must stay unlocked to roll.")
+			return
+		end
+		local items = Fusion.peek(DataService.Fusion.Items) or {}
+		local haveLocks = items.stat_lock or 0
+		local needLocks = statLockCost(curLocks + 1)
+		if haveLocks < needLocks then
+			showTopBanner("No Stat Locks", string.format("You need %d Stat Lock(s) (you have %d).", needLocks, haveLocks))
+			return
+		end
+		S.statLocked[statId] = true
+		refreshStatRow()
+	end))
+	table.insert(refreshers, refreshStatRow)
+	refreshStatRow()
+end
+
+info(traitPage, function()
+	local items = Fusion.peek(DataService.Fusion.Items) or {}
+	return string.format("STAT :: %s  |  rolls %d  |  rerolls %d  |  locks %d", S.statStatus, S.statRollsCount, items.stat_reroll or 0, items.stat_lock or 0)
+end)
+
+-- Top-center visual banner notification (used by Auto Ascension & Stat Reroll)
 do
 	local activeBanner
 	showTopBanner = function(titleText, subText)
@@ -3970,6 +4184,141 @@ runAscensionAll = function()
 	end)
 end
 
+---------------------------------------------------------------------------------------------------
+-- Auto Stat Reroll: rolls all 3 unlocked stats at once (Network.RerollChampionStats).
+-- Automatically locks stats that hit a target grade if Stat Locks are available; stops with a
+-- warning banner if rolling would overwrite a target stat without a Stat Lock.
+---------------------------------------------------------------------------------------------------
+
+task.spawn(function()
+	while not stopped do
+		if not S.autoStatReroll then
+			if S.statStatus == "Off" or S.statStatus:sub(1, 7) == "Rolling" then
+				S.statStatus = "Off"
+			end
+			task.wait(0.25)
+			continue
+		end
+
+		local uid = S.statChampionUid
+		if not uid then
+			S.statStatus = "Select a champion first"
+			S.autoStatReroll = false
+			continue
+		end
+		if next(S.targetStatGrades) == nil then
+			S.statStatus = "Select at least 1 target grade"
+			S.autoStatReroll = false
+			continue
+		end
+
+		local champs = Fusion.peek(DataService.Fusion.Champions) or {}
+		local champ = champs[uid]
+		if not champ then
+			S.statStatus = "Champion not found"
+			S.autoStatReroll = false
+			continue
+		end
+
+		local items = Fusion.peek(DataService.Fusion.Items) or {}
+		local haveRerolls = items.stat_reroll or 0
+		local haveLocks = items.stat_lock or 0
+		local sr = type(champ.stat_rolls) == "table" and champ.stat_rolls or {}
+
+		-- Check if all 3 stats already match target grades
+		local allHit = true
+		for _, stDef in ipairs(STAT_LIST) do
+			local roll = sr[stDef.id]
+			if not (roll and S.targetStatGrades[roll.grade]) then
+				allHit = false
+				break
+			end
+		end
+		if allHit then
+			S.statStatus = "All 3 stats hit target!"
+			S.autoStatReroll = false
+			showTopBanner("Stat Reroll Complete", "All 3 stats reached your target grade!")
+			continue
+		end
+
+		-- Auto-lock any unlocked stat that hit a target grade; if no Stat Lock, STOP to protect it!
+		local protectedStop = false
+		for _, stDef in ipairs(STAT_LIST) do
+			local sid = stDef.id
+			local roll = sr[sid]
+			if roll and S.targetStatGrades[roll.grade] and not S.statLocked[sid] then
+				local curLocks = lockedCount()
+				if curLocks >= #STAT_LIST - 1 then
+					S.statStatus = "All 3 stats hit target!"
+					S.autoStatReroll = false
+					protectedStop = true
+					break
+				end
+				local needLocks = statLockCost(curLocks + 1)
+				if haveLocks < needLocks then
+					S.statStatus = "Stopped: no Stat Lock to keep " .. tostring(stDef.displayName) .. " (" .. tostring(roll.grade) .. ")"
+					S.autoStatReroll = false
+					showTopBanner(
+						"Stat Reroll Stopped",
+						string.format("No Stat Lock! Rolling would lose %s (%s).", tostring(stDef.displayName), tostring(roll.grade))
+					)
+					protectedStop = true
+					break
+				end
+				S.statLocked[sid] = true
+			end
+		end
+		if protectedStop then
+			continue
+		end
+
+		-- Build locked array and verify reroll + lock item costs
+		local lockedArr = {}
+		for _, stDef in ipairs(STAT_LIST) do
+			if S.statLocked[stDef.id] then
+				table.insert(lockedArr, stDef.id)
+			end
+		end
+		if #lockedArr >= #STAT_LIST then
+			S.statStatus = "All stats locked"
+			S.autoStatReroll = false
+			continue
+		end
+
+		local costTbl = {}
+		pcall(function()
+			costTbl = StatRolls.getRerollCost(#lockedArr) or {}
+		end)
+		local needRerolls = costTbl.stat_reroll or 1
+		local needLocks = costTbl.stat_lock or #lockedArr
+		if haveRerolls < needRerolls then
+			S.statStatus = "Out of Stat Rerolls"
+			S.autoStatReroll = false
+			showTopBanner("Out of Stat Rerolls", "You don't have enough Stat Rerolls left.")
+			continue
+		end
+		if haveLocks < needLocks then
+			S.statStatus = "Out of Stat Locks (need " .. tostring(needLocks) .. ")"
+			S.autoStatReroll = false
+			showTopBanner("Out of Stat Locks", string.format("Need %d Stat Lock(s) to protect locked stats.", needLocks))
+			continue
+		end
+
+		S.statStatus = "Rolling..."
+		local okR, resR = pcall(function()
+			return Network.RerollChampionStats:InvokeServer(uid, lockedArr)
+		end)
+		if okR and type(resR) == "table" and resR.success then
+			S.statRollsCount += 1
+			task.wait(0.18)
+		else
+			local reason = type(resR) == "table" and resR.reason or tostring(resR)
+			S.statStatus = "Stopped: " .. tostring(reason)
+			S.autoStatReroll = false
+		end
+	end
+end)
+
 -- Misc
 local miscPage = newPage("Misc", 4)
 section(miscPage, "Auto Ult")
@@ -4070,6 +4419,7 @@ function api.Destroy()
 	S.oneShotRun = false
 	S.autoStar = false
 	S.autoTrait = false
+	S.autoStatReroll = false
 	S.magnetDrops = false
 	pcall(applyMagnet)
 	pcall(Walker.stop)

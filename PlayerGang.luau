@@ -11,14 +11,14 @@ local CONFIG = {
 	-- Golden HP x2 coins x10, Tiny HP x0.5 never on bosses, Enchanted HP x2 + shard). Common = none of them
 	MobVariants = { "Common", "Giant", "Golden", "Tiny", "Enchanted" },
 	ApproachDistance = 12, -- how close movement brings the character to a mob
-	AttackTick = 0.25,
-	RetargetHold = 2,
+	AttackTick = 0.15,
+	RetargetHold = 0.45,
 	ClickInterval = 0.17,
 	TargetTimeout = 45, -- give up on one mob after this many seconds
-	WalkStuckTime = 2.5, -- walk mode: jump / repath if no progress for this long
+	WalkStuckTime = 1.4, -- walk mode: jump / repath if no progress for this long
 	WalkGiveUpStucks = 3, -- walk mode: cancel after this many stuck events in a row
 	WalkGiveUpPathFails = 3, -- walk mode: cancel after this many failed route computations with no clear line
-	UnreachableCooldown = 60, -- auto farm skips a mob it could not reach for this long
+	UnreachableCooldown = 15, -- auto farm skips a mob it could not reach for this long
 	TweenSpeeds = { 60, 100, 150, 250, 400 },
 	StarIntervals = { 0.5, 1, 2, 5 },
 	StarRadius = 12, -- native: Star_Render sets Core.Star when HumanoidRootPart is within 12 studs of Star.HumanoidRootPart
@@ -160,6 +160,7 @@ local connections = {}
 local stopped = false
 local moveToken = 0 -- bump to cancel any running movement
 local activeTween = nil
+local filterVersion = 0 -- bumped whenever selectedMobs / mobVariants / tiers / targetMode change
 local unreachable = {} -- [enemy Instance] = os.clock() when it was given up on
 
 ------------------------------------------------------------------------------
@@ -917,12 +918,19 @@ end
 
 local sent = {}
 
+local function bumpFilters()
+	filterVersion += 1
+	S.target = nil
+	table.clear(sent)
+	table.clear(unreachable)
+	cancelMovement()
+end
+
 local function sendShadowsAt(target, now)
 	local shadows = getMyShadows()
 	if #shadows == 0 then
 		return
 	end
-	local sendAll = (Core.Data.Settings or {})["Send All Shadows"] == true
 	for _, shadow in ipairs(shadows) do
 		local value = shadow:FindFirstChild("Target_Enemy")
 		if value.Value == target and not isDead(target) then
@@ -933,9 +941,6 @@ local function sendShadowsAt(target, now)
 				sent[shadow.Name] = { Enemy = target, Time = now }
 				Bridge:FireServer("Shadows", "Attack", "Attack", target:GetAttribute("Class"), target, shadow.Name)
 				S.attacksSent += 1
-				if not sendAll then
-					break
-				end
 			end
 		end
 	end
@@ -1203,6 +1208,7 @@ local function farmLoop()
 				continue
 			end
 		end
+		local myFilterVer = filterVersion
 		local target = pickTarget(root, (starMode or roomStand) and CONFIG.AttackRange or nil, starMode)
 		if target ~= S.target then
 			table.clear(sent)
@@ -1226,16 +1232,36 @@ local function farmLoop()
 			-- once we start moving, go all the way close to the mob. In a Walk trial we stop as soon
 			-- as the mob is in view and within 40 studs (goal nil ends the walk; the fight starts)
 			local sight = trialSight.active()
+			local lastPrioCheck = os.clock()
 			local reached, reason = moveTo(function()
-				if isDead(target) then
+				if isDead(target) or filterVersion ~= myFilterVer or not passesFilters(target) then
 					return nil
 				end
 				local r = getRoot()
 				if sight and r and (target.Position - r.Position).Magnitude <= 40 and trialSight.canSee(r, target) then
 					return nil
 				end
+				-- While traveling, if a higher-priority target spawned (e.g. Boss in BossFirst), switch immediately
+				if r and not sight and os.clock() - lastPrioCheck >= 0.4 then
+					lastPrioCheck = os.clock()
+					local prev = S.target
+					S.target = nil
+					local better = pickTarget(r, nil, false)
+					S.target = prev
+					if better and better ~= target then
+						local curScore = scoreEnemy(S.targetMode, target, (target.Position - r.Position).Magnitude)
+						local newScore = scoreEnemy(S.targetMode, better, (better.Position - r.Position).Magnitude)
+						if newScore + 15 < curScore then
+							return nil
+						end
+					end
+				end
 				return target.Position
 			end, CONFIG.ApproachDistance)
+			if filterVersion ~= myFilterVer or not passesFilters(target) then
+				S.target = nil
+				continue
+			end
 			if sight and not reached and not reason and not isDead(target) then
 				reached = true -- stopped on purpose: mob in view
 			end
@@ -1262,6 +1288,10 @@ local function farmLoop()
 		local lastHp = tonumber(target:GetAttribute("Health"))
 		started = os.clock()
 		while (S.farm or (starMode and S.starAttack)) and not stopped and not isDead(target) do
+			if filterVersion ~= myFilterVer or not (if starMode then passesStarFilters(target) else passesFilters(target)) then
+				S.target = nil
+				break -- filter or priority changed: retarget immediately
+			end
 			if starMode and S.starWorld ~= "Current" and Core.Data.Map ~= S.starWorld then
 				break -- Star world changed while fighting: go portal now
 			end
@@ -3633,6 +3663,7 @@ end)
 		chips[name] = b
 		table.insert(connections, b.MouseButton1Click:Connect(function()
 			S.mobVariants[name] = not S.mobVariants[name] or nil
+			bumpFilters()
 		end))
 	end
 	table.insert(refreshers, function()
@@ -3657,6 +3688,7 @@ selector(farmPage, "Target priority", { "Nearest", "Weakest", "Strongest", "Boss
 	return S.targetMode
 end, function(v)
 	S.targetMode = v
+	bumpFilters()
 end)
 
 
@@ -4118,6 +4150,7 @@ do
 				rows[name] = r
 				rowConns[name] = r.MouseButton1Click:Connect(function()
 					S.selectedMobs[name] = not S.selectedMobs[name] or nil
+					bumpFilters()
 					refresh()
 				end)
 			end
@@ -4145,6 +4178,7 @@ do
 	table.insert(connections, okBtn.MouseButton1Click:Connect(mobsPicker.Close))
 	table.insert(connections, clearBtn.MouseButton1Click:Connect(function()
 		table.clear(S.selectedMobs)
+		bumpFilters()
 		refresh()
 	end))
 end

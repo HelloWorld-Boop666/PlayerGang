@@ -480,8 +480,12 @@ local function isFree(position, params)
 end
 
 -- Root position standing on ground near `point`, or nil.
+-- Starts low (+8 studs) first so indoor roofs (e.g. Trial room ceiling ~40 studs up) are never hit!
 local function groundAt(point, params)
-	local hit = workspace:Raycast(point + Vector3.new(0, 40, 0), Vector3.new(0, -120, 0), params)
+	local hit = workspace:Raycast(point + Vector3.new(0, 8, 0), Vector3.new(0, -30, 0), params)
+	if not hit and not inTrial() then
+		hit = workspace:Raycast(point + Vector3.new(0, 40, 0), Vector3.new(0, -120, 0), params)
+	end
 	if not hit then
 		return nil
 	end

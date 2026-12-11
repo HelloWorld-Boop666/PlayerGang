@@ -135,6 +135,7 @@ local S = {
 	starIntervalIndex = 2,
 	antiAfk = true, -- resets the game's own idle counter so its Auto Rejoin (900 s) never wipes the hub
 	afkRenderOff = false,
+	fpsCap = "Unlimited",
 	hideKey = CONFIG.ToggleKey,
 	bindingKey = false,
 	target = nil,
@@ -5718,6 +5719,18 @@ toggle(miscPage, "Anti AFK", function()
 end, function(v)
 	S.antiAfk = v
 end)
+function S._applyFpsCap()
+	if not setfpscap then
+		return
+	end
+	if S.afkRenderOff then
+		pcall(setfpscap, 30)
+	elseif S.fpsCap == "Unlimited" or not S.fpsCap then
+		pcall(setfpscap, 0)
+	else
+		pcall(setfpscap, tonumber(S.fpsCap) or 0)
+	end
+end
 toggle(miscPage, "AFK Mode (3D Render Off + 30 FPS)", function()
 	return S.afkRenderOff
 end, function(v)
@@ -5725,9 +5738,13 @@ end, function(v)
 	pcall(function()
 		RunService:Set3dRenderingEnabled(not v)
 	end)
-	if setfpscap then
-		pcall(setfpscap, v and 30 or 0)
-	end
+	S._applyFpsCap()
+end)
+selector(miscPage, "FPS Cap", { "30", "45", "60", "90", "Unlimited" }, function()
+	return tostring(S.fpsCap or "Unlimited")
+end, function(v)
+	S.fpsCap = v
+	S._applyFpsCap()
 end)
 local miscInfo = info(miscPage, 24)
 section(miscPage, "Hub")
@@ -5927,7 +5944,7 @@ end
 ------------------------------------------------------------------------------
 local CONFIG_FILE = "ephs_hub_config.json"
 local SAVE_KEYS = { "farm", "moveMode", "tweenSpeedIndex", "targetMode", "autoCollect", "prioritizeEnchanted", "autoStar", "starAttack",
-	"starMulti", "starIntervalIndex", "antiAfk", "afkRenderOff", "autoTrial", "trialTarget", "trialMoveMode", "trialLeaveRoom", "autoQuest", "questMoveMode", "shadowBoost",
+	"starMulti", "starIntervalIndex", "antiAfk", "afkRenderOff", "fpsCap", "autoTrial", "trialTarget", "trialMoveMode", "trialLeaveRoom", "autoQuest", "questMoveMode", "shadowBoost",
 	"autoPassive", "passiveShadow", "passiveTargets", "passiveMoveMode", "modeOrder", "starWorld", "teams", "modeTeams", "incubatorMoveMode", "passiveTeam", "mobVariants",
 	"potionPity", "potionPityAt", "potionPityItem", "potionPityTier", "walkSpeedOn", "walkSpeed",
 	"autoClaimAch", "autoSpinWheel", "autoMerchant", "merchantItem" }
@@ -6014,9 +6031,9 @@ do
 		pcall(function()
 			RunService:Set3dRenderingEnabled(false)
 		end)
-		if setfpscap then
-			pcall(setfpscap, 30)
-		end
+	end
+	if S._applyFpsCap then
+		S._applyFpsCap()
 	end
 	-- keep every mode in the priority list even if an older config saved fewer
 	if type(S.modeOrder) ~= "table" then

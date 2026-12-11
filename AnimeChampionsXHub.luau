@@ -191,6 +191,7 @@ local S = {
 	antiAfk = true,
 	antiAfkBlocked = 0,
 	afkRenderOff = false,
+	fpsCap = "Unlimited",
 
 	savedTeams = {}, -- ["Team 1"] = { uid1, uid2, ... }
 	modeTeams = { farm = "Current", boss = "Current", raid = "Current", tower = "Current" },
@@ -3181,7 +3182,7 @@ local T = {
 
 local HttpService = game:GetService("HttpService")
 local CONFIG_FILE = "ACX_hub_config.json"
-Settings = { hideKey = "RightShift", autoQuest = false, questWorld = "pirate", questLine = "All", questMoveType = "Walk", bossFarm = false, bossOneShot = false, bossWorld = "alien", bossMoveType = "Walk", oneShotRun = false, runWorld = "pirate", selectedRun = "pirate_lieutenant", runMoveType = "Walk", magnetDrops = false, magnetRadius = 120, raidOneShot = false, raidLoop = false, raidBase = "marines", raidTier = 0, raidMoveType = "Walk", autoTower = false, towerAutoRetry = false, towerId = "infinite", towerMoveType = "Walk", antiAfk = true, afkRenderOff = false, savedTeams = {}, modeTeams = { farm = "Current", boss = "Current", raid = "Current", tower = "Current" } } -- LeftShift is the game's Sprint
+Settings = { hideKey = "RightShift", autoQuest = false, questWorld = "pirate", questLine = "All", questMoveType = "Walk", bossFarm = false, bossOneShot = false, bossWorld = "alien", bossMoveType = "Walk", oneShotRun = false, runWorld = "pirate", selectedRun = "pirate_lieutenant", runMoveType = "Walk", magnetDrops = false, magnetRadius = 120, raidOneShot = false, raidLoop = false, raidBase = "marines", raidTier = 0, raidMoveType = "Walk", autoTower = false, towerAutoRetry = false, towerId = "infinite", towerMoveType = "Walk", antiAfk = true, afkRenderOff = false, fpsCap = "Unlimited", savedTeams = {}, modeTeams = { farm = "Current", boss = "Current", raid = "Current", tower = "Current" } } -- LeftShift is the game's Sprint
 
 pcall(function()
 	if isfile and isfile(CONFIG_FILE) then
@@ -3234,14 +3235,27 @@ end
 if type(Settings.afkRenderOff) == "boolean" then
 	S.afkRenderOff = Settings.afkRenderOff
 end
+if type(Settings.fpsCap) == "string" and (Settings.fpsCap == "30" or Settings.fpsCap == "45" or Settings.fpsCap == "60" or Settings.fpsCap == "90" or Settings.fpsCap == "Unlimited") then
+	S.fpsCap = Settings.fpsCap
+end
+local function applyFpsCap()
+	if not setfpscap then
+		return
+	end
+	if S.afkRenderOff then
+		pcall(setfpscap, 30)
+	elseif S.fpsCap == "Unlimited" then
+		pcall(setfpscap, 0)
+	else
+		pcall(setfpscap, tonumber(S.fpsCap) or 0)
+	end
+end
 if S.afkRenderOff then
 	pcall(function()
 		RunService:Set3dRenderingEnabled(false)
 	end)
-	if setfpscap then
-		pcall(setfpscap, 30)
-	end
 end
+applyFpsCap()
 if type(Settings.savedTeams) == "table" then
 	S.savedTeams = Settings.savedTeams
 end
@@ -5788,10 +5802,30 @@ end, function(v)
 	pcall(function()
 		RunService:Set3dRenderingEnabled(not v)
 	end)
-	if setfpscap then
-		pcall(setfpscap, v and 30 or 0)
-	end
+	applyFpsCap()
 end)
+dropList(miscPage, function()
+	local extra = S.afkRenderOff and " (AFK: 30)" or ""
+	return 'FPS Cap: <font color="#FF2A3D">' .. tostring(S.fpsCap) .. "</font>" .. extra
+end, function()
+	local items = {}
+	for _, opt in ipairs({ "30", "45", "60", "90", "Unlimited" }) do
+		table.insert(items, {
+			text = opt == "Unlimited" and "Unlimited" or (opt .. " FPS"),
+			right = opt == "Unlimited" and "uncapped" or (opt .. " fps"),
+			isOn = function()
+				return S.fpsCap == opt
+			end,
+			onClick = function()
+				S.fpsCap = opt
+				Settings.fpsCap = opt
+				saveSettings()
+				applyFpsCap()
+			end,
+		})
+	end
+	return items
+end, nil, true)
 info(miscPage, function()
 	local n = 0
 	for _ in pairs(disabledAfkConns) do n += 1 end

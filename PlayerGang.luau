@@ -2704,11 +2704,17 @@ end
 function Teams.onDrop(id, info)
 	local mode = activeTeamMode()
 	local cfg = mode and S.modeTeams[mode]
-	if not (cfg and cfg.switch and switchAt(cfg) == 0 and findTeam(cfg.switch)) then
+	local at = cfg and switchAt(cfg) or 100
+	local swTeam = (cfg and cfg.switch and at < 100) and findTeam(cfg.switch) or nil
+	if not swTeam then
 		return false
 	end
 	if not deathSwap and not tierAllowed(cfg, mode, dropTier(info)) then
 		return false -- this category keeps the base team
+	end
+	-- In HP% mode (1..99), if the switch team is already equipped, no need to hold the drop
+	if at > 0 and not deathSwap and teamIsEquipped(swTeam) then
+		return false
 	end
 	if not table.find(pendingDrops, id) then
 		table.insert(pendingDrops, id)

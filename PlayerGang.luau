@@ -174,7 +174,7 @@ end
 
 local function scoreEnemy(mode, enemy, distance)
 	-- Enchanted Hunt: Enchanted mobs ALWAYS beat everything (even Bosses in BossFirst / Strongest)
-	if S.prioritizeEnchanted and not trialFarming() and S.modeOverride ~= "Quest" and enemy:GetAttribute("Enchanted") then
+	if S.prioritizeEnchanted and S.modeOverride ~= "Trial" and S.modeOverride ~= "Quest" and enemy:GetAttribute("Enchanted") then
 		return -1e15 + distance
 	end
 	-- rank by MaxHealth (fixed per mob), not current Health: a mob we already hurt must not drop
@@ -482,7 +482,7 @@ end
 -- Root position standing on ground near `point`, or nil.
 -- Starts low (+8 studs) first so indoor roofs (e.g. Trial room ceiling ~40 studs up) are never hit!
 local function groundAt(point, params)
-	local hit = workspace:Raycast(point + Vector3.new(0, 8, 0), Vector3.new(0, -30, 0), params)
+	local hit = workspace:Raycast(point + Vector3.new(0, 12, 0), Vector3.new(0, -40, 0), params)
 	if not hit and not inTrial() then
 		hit = workspace:Raycast(point + Vector3.new(0, 40, 0), Vector3.new(0, -120, 0), params)
 	end

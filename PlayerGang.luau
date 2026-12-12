@@ -113,6 +113,7 @@ local S = {
 	raidMoveMode = "Tween", -- Walk | Tween (no instant teleport)
 	raidTicketMode = "Free only", -- Free only | Free then Paid | Paid only
 	raidOnlyMassive = false,
+	raidBuyOnMassive = false, -- if Massive Raid opens with 0 tickets, buy 1 from Trial Merchant (100 Trial Shards)
 	raidWorlds = {}, -- [worldName] = true; empty = all worlds
 	raidStatus = "Off",
 	autoQuest = false,
@@ -2207,6 +2208,68 @@ do
 	end
 	S._raidPreview = raidPreview
 
+	local function findTrialRaidTicket()
+		local tm = Core.Shared and Core.Shared.Merchants and Core.Shared.Merchants.TrialMerchant
+		if type(tm) ~= "table" or type(tm.Items) ~= "table" then
+			return nil
+		end
+		local R = Core.Shared and Core.Shared.Raids
+		local fKey = (R and R.Tickets and R.Tickets.Free) or "RaidTicketFree"
+		for i, it in ipairs(tm.Items) do
+			if type(it) == "table" and it.Item == fKey then
+				return i, it, tm.Currency or "TrialShard"
+			end
+		end
+		return nil
+	end
+
+	local function canBuyTrialRaidTicket()
+		local idx, it, currency = findTrialRaidTicket()
+		if not (idx and it) then
+			return false
+		end
+		local inv = (Core.Data and Core.Data.Inventory) or {}
+		local have = tonumber(inv[currency]) or tonumber(Core.Data and Core.Data[currency]) or 0
+		return have >= (tonumber(it.Price) or 100)
+	end
+
+	local function buyTrialRaidTicket()
+		local itemIdx, it = findTrialRaidTicket()
+		if not (itemIdx and it) then
+			return false
+		end
+		local beforeFree = ticketCounts()
+		S.raidStatus = "Massive Raid: buying ticket in Trial Lobby..."
+		if Core.Data.Map ~= "Trial Lobby" then
+			Bridge:FireServer("General", "Portal", "Lobby", "Trial Lobby")
+			if not waitUntil(function()
+				return Core.Data.Map == "Trial Lobby"
+			end, 10) then
+				return false
+			end
+			task.wait(0.8)
+		end
+		local srv = workspace:FindFirstChild("Server")
+		local interact = srv and srv:FindFirstChild("Interact")
+		local lobby = interact and interact:FindFirstChild("Trial Lobby")
+		local merch = lobby and lobby:FindFirstChild("TrialMerchant")
+		if merch then
+			local anchor = merch:FindFirstChild("PromptAnchor")
+			moveTo(function()
+				if anchor and anchor:IsA("Attachment") then
+					return anchor.WorldPosition
+				end
+				return merch.Parent and merch.Position or nil
+			end, 6)
+		end
+		Bridge:FireServer("General", "Merchant", "Buy", "TrialMerchant", itemIdx)
+		local got = waitUntil(function()
+			local nowFree = ticketCounts()
+			return nowFree > beforeFree
+		end, 4)
+		return got
+	end
+
 	local function raidWorldAllowed(world)
 		if type(S.raidWorlds) ~= "table" or next(S.raidWorlds) == nil then
 			return true
@@ -2277,6 +2340,9 @@ do
 				return false
 			end
 			if not pickTicketKind(idx) then
+				if massive and S.raidBuyOnMassive and canBuyTrialRaidTicket() then
+					return true
+				end
 				S.raidStatus = "No allowed Raid ticket (" .. tostring(S.raidTicketMode) .. ")"
 				return false
 			end
@@ -2293,10 +2359,19 @@ do
 				return false
 			end
 			local world = tostring(rf:GetAttribute("World") or "")
+			local massive = rf:GetAttribute("Massive") == true
 			local idx = rf:GetAttribute("Index")
 			local kind = pickTicketKind(idx)
+			if not kind and massive and S.raidBuyOnMassive and canBuyTrialRaidTicket() then
+				if buyTrialRaidTicket() then
+					kind = pickTicketKind(idx) or "Free"
+				end
+			end
 			if not kind or world == "" then
 				return false
+			end
+			if rf:GetAttribute("Phase") ~= "Portal" then
+				return inRaid()
 			end
 			if Core.Data.Map ~= world then
 				S.raidStatus = "Portal to " .. world .. " for Raid"
@@ -4733,6 +4808,11 @@ do
 	end, function(v)
 		S.raidOnlyMassive = v
 	end)
+	toggle(farmPage, "Auto buy ticket on Massive (Trial Shop: 100 shards)", function()
+		return S.raidBuyOnMassive == true
+	end, function(v)
+		S.raidBuyOnMassive = v
+	end)
 	local rwOpen = false
 	local rwFrame = make("Frame", {
 		Size = UDim2.new(1, 0, 0, 0),
@@ -6689,7 +6769,7 @@ end
 ------------------------------------------------------------------------------
 local CONFIG_FILE = "ephs_hub_config.json"
 local SAVE_KEYS = { "farm", "moveMode", "tweenSpeedIndex", "targetMode", "autoCollect", "prioritizeEnchanted", "autoStar", "starAttack",
-	"starMulti", "starIntervalIndex", "antiAfk", "afkRenderOff", "fpsCap", "autoTrial", "trialTarget", "trialMoveMode", "trialLeaveRoom", "autoRaid", "raidMoveMode", "raidTicketMode", "raidOnlyMassive", "raidWorlds", "autoQuest", "questMoveMode", "secretQuestId", "secretQuestMoveMode", "shadowBoost",
+	"starMulti", "starIntervalIndex", "antiAfk", "afkRenderOff", "fpsCap", "autoTrial", "trialTarget", "trialMoveMode", "trialLeaveRoom", "autoRaid", "raidMoveMode", "raidTicketMode", "raidOnlyMassive", "raidBuyOnMassive", "raidWorlds", "autoQuest", "questMoveMode", "secretQuestId", "secretQuestMoveMode", "shadowBoost",
 	"autoPassive", "passiveShadow", "passiveTargets", "passiveMoveMode", "modeOrder", "starWorld", "teams", "modeTeams", "incubatorMoveMode", "passiveTeam", "mobVariants",
 	"potionPity", "potionPityAt", "potionPityItem", "potionPityTier", "walkSpeedOn", "walkSpeed",
 	"autoClaimAch", "autoSpinWheel", "autoMerchant", "merchantItem" }

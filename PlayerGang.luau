@@ -4643,7 +4643,7 @@ local function modeTeamBlock(page, mode)
 		end, function(v)
 			cfg().base = v
 		end)
-		teamPicker(page, "Reward team (Boss <= 10%)", function()
+		teamPicker(page, "Reward team (Boss ≤ 10%)", function()
 			return cfg().reward
 		end, function(v)
 			cfg().reward = v

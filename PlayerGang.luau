@@ -109,6 +109,12 @@ local S = {
 	trialMoveMode = "Walk", -- Walk | Tween (inside the Trial "Tween" teleports straight to the mob)
 	trialLeaveRoom = 0, -- 0 = never leave early
 	trialStatus = "Off",
+	autoRaid = false,
+	raidMoveMode = "Tween", -- Walk | Tween (no instant teleport)
+	raidTicketMode = "Free only", -- Free only | Free then Paid | Paid only
+	raidOnlyMassive = false,
+	raidWorlds = {}, -- [worldName] = true; empty = all worlds
+	raidStatus = "Off",
 	autoQuest = false,
 	clickInterval = 0.03, -- fastest that pays off (712): every frame (~64/s) dealt no more damage than 0.03 s (~26/s)
 	remoteStar = false, -- (toggle removed from the UI; always off, not saved)
@@ -124,8 +130,8 @@ local S = {
 	starWorld = "Current", -- Auto Star world: "Current" or a world name (portal there first)
 	teams = {}, -- hub teams: { { name = "Money", ids = { guid, ... } }, ... } (saved in the hub config)
 	-- per mode: base team while farming, switch team once the target's HP% <= pct (0 = off)
-	modeTeams = { Farm = {}, Summon = {}, Trial = {}, Quest = {} },
-	modeOrder = { "Trial", "Passive", "Incubator", "SecretQuest", "Quest", "Summon", "Farm" }, -- priority, first = most important (Summon = Auto Star, Farm = Auto Farm)
+	modeTeams = { Farm = {}, Summon = {}, Trial = {}, Raid = {}, Quest = {} },
+	modeOrder = { "Raid", "Trial", "Passive", "Incubator", "SecretQuest", "Quest", "Summon", "Farm" }, -- priority, first = most important (Summon = Auto Star, Farm = Auto Farm)
 	questMoveMode = "Walk", -- Walk | Tween
 	questStatus = "Off",
 	secretQuest = false,
@@ -241,6 +247,10 @@ local function getEnemiesFolder()
 	local mapDef = Core.Shared and Core.Shared.Maps and Core.Shared.Maps[mapName]
 	if type(mapDef) == "table" and mapDef.Gamemode then
 		local session = LocalPlayer:GetAttribute("GamemodeSession")
+		if not session and mapDef.Gamemode == "Raid" then
+			local rFolder = server:FindFirstChild("Raid")
+			session = rFolder and rFolder:GetAttribute("Key")
+		end
 		local gamemodes = enemies:FindFirstChild("Gamemodes")
 		return (session and gamemodes) and gamemodes:FindFirstChild(tostring(session)) or nil
 	end
@@ -284,6 +294,9 @@ local function getMyShadows()
 end
 
 local function canTarget(enemy, now)
+	if enemy:GetAttribute("Shield") == true then
+		return false -- Raid Boss is invulnerable while Shield is active
+	end
 	local trials = Core.Shared and Core.Shared.Trials
 	if trials and trials.CanTarget then
 		local ok, result = pcall(trials.CanTarget, trials, LocalPlayer, enemy, now)
@@ -295,6 +308,9 @@ end
 local function passesFilters(enemy)
 	if trialFarming() then
 		return true -- inside a trial every mob counts; the trial target mode decides
+	end
+	if (S._inRaid and S._inRaid()) or S.modeOverride == "Raid" then
+		return enemy:GetAttribute("Shield") ~= true
 	end
 	if S.modeOverride == "Quest" or S.modeOverride == "SecretQuest" then
 		if not S.questDifficult then
@@ -922,6 +938,8 @@ local function moveTo(getGoal, stopAt)
 		if mode == "Tween" then
 			return teleportTo(getGoal, stopAt, token)
 		end
+	elseif (S._inRaid and S._inRaid()) or S.modeOverride == "Raid" then
+		mode = S.raidMoveMode == "Walk" and "Walk" or "Tween"
 	elseif S.modeOverride == "SecretQuest" then
 		mode = S.secretQuestMoveMode == "Walk" and "Walk" or "Tween"
 	elseif S.modeOverride == "Quest" then
@@ -2087,6 +2105,258 @@ local function setAutoQuest(on)
 end
 
 ------------------------------------------------------------------------------
+-- Mode: Auto Raid (RaidColiseum). Opens every 30 min (:15 and :45) for 60s in a deterministic
+-- world (Shared.Raids:GetWorld(idx)) with 20% Massive Raid chance (6x HP, 10x rewards).
+-- Joins via Bridge("Gamemodes","Raid","Join","Free"|"Paid") within 30 studs of RaidPortal.
+-- Inside: 4 waves of 7 mobs while Boss has Shield==true; when Shield drops, focus Boss.
+------------------------------------------------------------------------------
+do
+	local function inRaid()
+		local mapDef = Core.Shared and Core.Shared.Maps and Core.Shared.Maps[Core.Data.Map]
+		return type(mapDef) == "table" and mapDef.Gamemode == "Raid"
+	end
+	S._inRaid = inRaid
+
+	local function raidFolder()
+		local srv = workspace:FindFirstChild("Server")
+		return srv and srv:FindFirstChild("Raid") or nil
+	end
+
+	local function ticketCounts()
+		local R = Core.Shared and Core.Shared.Raids
+		local inv = (Core.Data and Core.Data.Inventory) or {}
+		local fKey = (R and R.Tickets and R.Tickets.Free) or "RaidTicketFree"
+		local pKey = (R and R.Tickets and R.Tickets.Paid) or "RaidTicket"
+		local freeN = tonumber(inv[fKey]) or tonumber(Core.Data and Core.Data[fKey]) or 0
+		local paidN = tonumber(inv[pKey]) or tonumber(Core.Data and Core.Data[pKey]) or 0
+		return math.max(math.floor(freeN), 0), math.max(math.floor(paidN), 0)
+	end
+
+	local function pickTicketKind(index)
+		if index ~= nil and Core.Data and Core.Data.RaidPaid == index then
+			return "Free" -- already paid for this raid index, re-entry is free
+		end
+		local freeN, paidN = ticketCounts()
+		local m = S.raidTicketMode or "Free only"
+		if m == "Free only" then
+			return freeN >= 1 and "Free" or nil
+		elseif m == "Paid only" then
+			return paidN >= 1 and "Paid" or nil
+		else
+			if freeN >= 1 then
+				return "Free"
+			elseif paidN >= 1 then
+				return "Paid"
+			end
+			return nil
+		end
+	end
+
+	local function raidPreview()
+		local R = Core.Shared and Core.Shared.Raids
+		local rf = raidFolder()
+		local now = workspace:GetServerTimeNow()
+		local freeN, paidN = ticketCounts()
+		local phase = rf and rf:GetAttribute("Phase")
+		if phase == "Portal" then
+			local startAt = tonumber(rf:GetAttribute("StartAt")) or now
+			local left = math.max(math.ceil(startAt - now), 0)
+			local world = tostring(rf:GetAttribute("World") or "?")
+			local massive = rf:GetAttribute("Massive") == true
+			local idx = rf:GetAttribute("Index")
+			return {
+				phase = "Portal",
+				index = idx,
+				world = world,
+				massive = massive,
+				left = left,
+				free = freeN,
+				paid = paidN,
+				text = string.format("%s OPEN in %s (%s) | Free:%d Paid:%d", massive and "MASSIVE RAID" or "RAID", world, clock(left), freeN, paidN),
+			}
+		end
+		if R and R.GetIndex and R.StartOf and R.GetWorld and R.IsMassive then
+			local idx = R:GetIndex(now)
+			local startAt = R:StartOf(idx)
+			local portalTime = tonumber(R.PortalTime) or 60
+			if now >= startAt then
+				idx += 1
+				startAt = R:StartOf(idx)
+			end
+			local portalAt = startAt - portalTime
+			local waitSec = math.max(math.ceil(portalAt - now), 0)
+			local world = tostring(R:GetWorld(idx) or "?")
+			local massive = R:IsMassive(idx) == true
+			return {
+				phase = phase or "Idle",
+				index = idx,
+				world = world,
+				massive = massive,
+				left = waitSec,
+				free = freeN,
+				paid = paidN,
+				text = string.format("Next: %s in %s (%s) | Free:%d Paid:%d", massive and "MASSIVE (10x)" or "Normal", world, clock(waitSec), freeN, paidN),
+			}
+		end
+		return {
+			phase = phase or "Idle",
+			free = freeN,
+			paid = paidN,
+			text = string.format("Raid: %s | Free:%d Paid:%d", tostring(phase or "Idle"), freeN, paidN),
+		}
+	end
+	S._raidPreview = raidPreview
+
+	local function raidWorldAllowed(world)
+		if type(S.raidWorlds) ~= "table" or next(S.raidWorlds) == nil then
+			return true
+		end
+		return S.raidWorlds[world] == true
+	end
+
+	local function raidPortalPart(world)
+		local srv = workspace:FindFirstChild("Server")
+		local interact = srv and srv:FindFirstChild("Interact")
+		local wf = interact and interact:FindFirstChild(tostring(world))
+		return wf and wf:FindFirstChild("RaidPortal") or nil
+	end
+
+	local function raidExit()
+		setFarm(false)
+		cancelMovement()
+		if inRaid() then
+			S.raidStatus = "Leaving raid..."
+			local back = (modeMem.home and modeMem.home.map) or "Dragon World"
+			Bridge:FireServer("General", "Portal", "Teleport", back)
+			waitUntil(function()
+				return not inRaid()
+			end, 12)
+		end
+	end
+
+	function S._setAutoRaid(on)
+		S.autoRaid = on
+		if on and S._ensureModeOrder then
+			S._ensureModeOrder()
+		end
+		if not on then
+			S.raidStatus = "Off"
+		end
+		ensureScheduler()
+	end
+
+	registerMode({
+		name = "Raid",
+		priority = 1,
+		enabled = function()
+			return S.autoRaid == true
+		end,
+		isInside = inRaid,
+		isAvailable = function()
+			if inRaid() then
+				return true
+			end
+			local rf = raidFolder()
+			if not rf or rf:GetAttribute("Phase") ~= "Portal" then
+				return false
+			end
+			local world = tostring(rf:GetAttribute("World") or "")
+			local massive = rf:GetAttribute("Massive") == true
+			local idx = rf:GetAttribute("Index")
+			if S.raidOnlyMassive and not massive then
+				S.raidStatus = "Skipping Normal raid (Only Massive)"
+				return false
+			end
+			if not raidWorldAllowed(world) then
+				S.raidStatus = "Skipping raid in " .. world .. " (world filter)"
+				return false
+			end
+			local unlocked = (Core.Data and Core.Data.Maps_Unlocked) or {}
+			if not unlocked[world] then
+				S.raidStatus = "World locked: " .. world
+				return false
+			end
+			if not pickTicketKind(idx) then
+				S.raidStatus = "No allowed Raid ticket (" .. tostring(S.raidTicketMode) .. ")"
+				return false
+			end
+			return true
+		end,
+		status = function()
+			local p = raidPreview()
+			S.raidStatus = p.text
+			return "Raid: " .. p.text
+		end,
+		join = function()
+			local rf = raidFolder()
+			if not rf or rf:GetAttribute("Phase") ~= "Portal" then
+				return false
+			end
+			local world = tostring(rf:GetAttribute("World") or "")
+			local idx = rf:GetAttribute("Index")
+			local kind = pickTicketKind(idx)
+			if not kind or world == "" then
+				return false
+			end
+			if Core.Data.Map ~= world then
+				S.raidStatus = "Portal to " .. world .. " for Raid"
+				Bridge:FireServer("General", "Portal", "Teleport", world)
+				if not waitUntil(function()
+					return Core.Data.Map == world
+				end, 15) then
+					return false
+				end
+				task.wait(1.0)
+			end
+			local portal = raidPortalPart(world)
+			if portal then
+				S.raidStatus = "Moving to Raid portal in " .. world
+				moveTo(function()
+					return portal.Parent and portal.Position or nil
+				end, 18)
+			end
+			if rf:GetAttribute("Phase") ~= "Portal" then
+				return inRaid()
+			end
+			S.raidStatus = "Joining Raid (" .. kind .. " ticket)..."
+			Bridge:FireServer("Gamemodes", "Raid", "Join", kind)
+			return waitUntil(inRaid, 15)
+		end,
+		step = function()
+			if not inRaid() then
+				return
+			end
+			local rf = raidFolder()
+			local phase = rf and rf:GetAttribute("Phase") or ""
+			local wave = rf and rf:GetAttribute("Wave") or 0
+			local waves = rf and rf:GetAttribute("Waves") or 4
+			local alive = rf and rf:GetAttribute("Alive") or 0
+			local tag = (rf and rf:GetAttribute("Massive")) and "MASSIVE RAID" or "RAID"
+			if phase == "Finished" then
+				setFarm(false)
+				S.raidStatus = string.format("%s finished (%s) - waiting return", tag, tostring(rf and rf:GetAttribute("Result") or "Done"))
+				return
+			elseif phase == "Portal" or phase == "Starting" then
+				S.raidStatus = string.format("%s starting...", tag)
+				return
+			elseif phase == "Shield" then
+				S.raidStatus = string.format("%s Wave %d/%d (Shield: %d mobs)", tag, math.max(wave, 1), waves, alive)
+			elseif phase == "ShieldDrop" then
+				S.raidStatus = string.format("%s Wave %d/%d (Shield breaking...)", tag, math.max(wave, 1), waves)
+			elseif phase == "Boss" then
+				S.raidStatus = string.format("%s Wave %d/%d (Attacking Boss!)", tag, math.max(wave, 1), waves)
+			else
+				S.raidStatus = string.format("%s (%s)", tag, tostring(phase))
+			end
+			if not S.farm then
+				setFarm(true)
+			end
+		end,
+		exit = raidExit,
+	})
+end
+
+------------------------------------------------------------------------------
 -- Mode: Secret Quest (One-Time, e.g. Tanjiro Quest in Slayer Village -> 100 Kokushibo -> 100 Gems)
 -- Uses Core.Shared.Missions.List ("Secret_*") and Bridge("General","Quests","AcceptMission", id).
 -- Runs once until Done == true, then turns itself off automatically.
@@ -2766,7 +3036,9 @@ end
 -- which mode's team applies right now (Passive rolls do not swap teams)
 local function activeTeamMode()
 	local o = S.modeOverride
-	if inTrial() or o == "Trial" then
+	if (S._inRaid and S._inRaid()) or o == "Raid" then
+		return "Raid"
+	elseif inTrial() or o == "Trial" then
 		return "Trial"
 	elseif o == "Quest" then
 		return "Quest"
@@ -4436,6 +4708,103 @@ table.insert(refreshers, function()
 	trialInfo.Text = "trial: " .. tostring(S.trialStatus)
 end)
 
+section(farmPage, "Raid")
+do
+	local raidPreviewInfo = info(farmPage, 28)
+	toggle(farmPage, "Auto Raid (join, clear, come back)", function()
+		return S.autoRaid == true
+	end, function(v)
+		if S._setAutoRaid then
+			S._setAutoRaid(v)
+		end
+	end)
+	selector(farmPage, "Raid movement", { "Walk", "Tween" }, function()
+		return S.raidMoveMode == "Walk" and "Walk" or "Tween"
+	end, function(v)
+		S.raidMoveMode = v
+	end)
+	selector(farmPage, "Raid tickets", { "Free only", "Free then Paid", "Paid only" }, function()
+		return S.raidTicketMode or "Free only"
+	end, function(v)
+		S.raidTicketMode = v
+	end)
+	toggle(farmPage, "Only Massive Raid (10x rewards)", function()
+		return S.raidOnlyMassive == true
+	end, function(v)
+		S.raidOnlyMassive = v
+	end)
+	local rwOpen = false
+	local rwFrame = make("Frame", {
+		Size = UDim2.new(1, 0, 0, 0),
+		AutomaticSize = Enum.AutomaticSize.Y,
+		BackgroundColor3 = T.Field,
+		BorderSizePixel = 0,
+		Visible = false,
+		LayoutOrder = nextOrder() + 1,
+		ZIndex = 2,
+		Parent = farmPage,
+	}, {
+		corner(4),
+		stroke(T.Stroke, 1, 0),
+		make("UIListLayout", { Padding = UDim.new(0, 3), SortOrder = Enum.SortOrder.LayoutOrder }),
+		make("UIPadding", { PaddingTop = UDim.new(0, 6), PaddingBottom = UDim.new(0, 6), PaddingLeft = UDim.new(0, 6), PaddingRight = UDim.new(0, 6) }),
+	})
+	local _, rwBtn = button(farmPage, "Raid worlds", function()
+		rwOpen = not rwOpen
+		rwFrame.Visible = rwOpen
+	end)
+	rwFrame.LayoutOrder = nextOrder()
+	local rwItemBtns = {}
+	local rWorlds = (Core.Shared and Core.Shared.Raids and Core.Shared.Raids.Worlds) or { "Dragon World", "Ninja Village", "Pirate Island", "Slayer Village", "Hollow World" }
+	for idx, w in ipairs(rWorlds) do
+		local b = make("TextButton", {
+			Size = UDim2.new(1, 0, 0, 26),
+			BackgroundColor3 = T.Tint,
+			BackgroundTransparency = 1,
+			AutoButtonColor = false,
+			Font = Enum.Font.GothamMedium,
+			TextSize = 13,
+			TextXAlignment = Enum.TextXAlignment.Left,
+			TextColor3 = T.Text,
+			Text = "   " .. w,
+			LayoutOrder = idx,
+			ZIndex = 3,
+			Parent = rwFrame,
+		}, { corner(4) })
+		table.insert(connections, b.MouseButton1Click:Connect(function()
+			if type(S.raidWorlds) ~= "table" then
+				S.raidWorlds = {}
+			end
+			S.raidWorlds[w] = not S.raidWorlds[w] and true or nil
+		end))
+		table.insert(rwItemBtns, { world = w, btn = b })
+	end
+	Teams.modeTeamBlock(farmPage, "Raid")
+	local raidInfo = info(farmPage, 24)
+	table.insert(refreshers, function()
+		if S._raidPreview then
+			raidPreviewInfo.Text = S._raidPreview().text
+		end
+		local picked = {}
+		if type(S.raidWorlds) == "table" then
+			for _, w in ipairs(rWorlds) do
+				if S.raidWorlds[w] then
+					table.insert(picked, w)
+				end
+			end
+		end
+		local arrow = rwOpen and " ▲" or " ▼"
+		rwBtn.Text = "Raid worlds: " .. (#picked == 0 and "All worlds" or table.concat(picked, ", ")) .. arrow
+		for _, entry in ipairs(rwItemBtns) do
+			local on = type(S.raidWorlds) == "table" and S.raidWorlds[entry.world] == true
+			entry.btn.BackgroundTransparency = on and 0 or 1
+			entry.btn.TextColor3 = on and T.Accent or T.Text
+			entry.btn.Text = (on and "✓ " or "   ") .. entry.world
+		end
+		raidInfo.Text = "raid: " .. (S.autoRaid and tostring(S.raidStatus) or "off")
+	end)
+end
+
 section(farmPage, "World Quest")
 toggle(farmPage, "Auto Quest (take, hunt, next world)", function()
 	return S.autoQuest
@@ -6052,7 +6421,7 @@ do
 			order[i], order[j] = order[j], order[i]
 		end
 	end
-	for i = 1, 7 do
+	for i = 1, 8 do
 		local r = row(miscPage, 30)
 		boxify(r)
 		local l = rowLabel(r, "", 0.7)
@@ -6320,7 +6689,7 @@ end
 ------------------------------------------------------------------------------
 local CONFIG_FILE = "ephs_hub_config.json"
 local SAVE_KEYS = { "farm", "moveMode", "tweenSpeedIndex", "targetMode", "autoCollect", "prioritizeEnchanted", "autoStar", "starAttack",
-	"starMulti", "starIntervalIndex", "antiAfk", "afkRenderOff", "fpsCap", "autoTrial", "trialTarget", "trialMoveMode", "trialLeaveRoom", "autoQuest", "questMoveMode", "secretQuestId", "secretQuestMoveMode", "shadowBoost",
+	"starMulti", "starIntervalIndex", "antiAfk", "afkRenderOff", "fpsCap", "autoTrial", "trialTarget", "trialMoveMode", "trialLeaveRoom", "autoRaid", "raidMoveMode", "raidTicketMode", "raidOnlyMassive", "raidWorlds", "autoQuest", "questMoveMode", "secretQuestId", "secretQuestMoveMode", "shadowBoost",
 	"autoPassive", "passiveShadow", "passiveTargets", "passiveMoveMode", "modeOrder", "starWorld", "teams", "modeTeams", "incubatorMoveMode", "passiveTeam", "mobVariants",
 	"potionPity", "potionPityAt", "potionPityItem", "potionPityTier", "walkSpeedOn", "walkSpeed",
 	"autoClaimAch", "autoSpinWheel", "autoMerchant", "merchantItem" }
@@ -6417,7 +6786,7 @@ do
 		end
 		-- a missing mode goes right after the one listed before it in the default order (Incubator after
 		-- Passive), not at the bottom: below Summon/Farm it would be blocked forever
-		local DEFAULT_ORDER = { "Trial", "Passive", "Incubator", "SecretQuest", "Quest", "Summon", "Farm" }
+		local DEFAULT_ORDER = { "Raid", "Trial", "Passive", "Incubator", "SecretQuest", "Quest", "Summon", "Farm" }
 		for i, name in ipairs(DEFAULT_ORDER) do
 			if not table.find(S.modeOrder, name) then
 				local prev = i > 1 and table.find(S.modeOrder, DEFAULT_ORDER[i - 1])
@@ -6435,12 +6804,12 @@ do
 	if type(S.modeTeams) ~= "table" then
 		S.modeTeams = {}
 	end
-	for _, m in ipairs({ "Farm", "Summon", "Trial", "Quest" }) do
+	for _, m in ipairs({ "Farm", "Summon", "Trial", "Raid", "Quest" }) do
 		if type(S.modeTeams[m]) ~= "table" then
 			S.modeTeams[m] = {}
 		end
 	end
-	if S.autoTrial or S.autoQuest or S.autoPassive or modeMem.snapshot then
+	if S.autoRaid or S.autoTrial or S.autoQuest or S.autoPassive or modeMem.snapshot then
 		ensureScheduler()
 	end
 	local last = ""
@@ -6532,7 +6901,7 @@ end
 		return true, (existed and "Profile updated: " or "Profile saved: ") .. name
 	end
 
-	local TOGGLES = { farm = setFarm, autoStar = setAutoStar, autoTrial = setAutoTrial, autoQuest = setAutoQuest, autoPassive = setAutoPassive }
+	local TOGGLES = { farm = setFarm, autoStar = setAutoStar, autoTrial = setAutoTrial, autoRaid = function(v) if S._setAutoRaid then S._setAutoRaid(v) end end, autoQuest = setAutoQuest, autoPassive = setAutoPassive }
 
 	local function loadProfile(name)
 		local data = name and profiles[name]

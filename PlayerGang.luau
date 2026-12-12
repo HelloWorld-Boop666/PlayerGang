@@ -777,6 +777,7 @@ local function tweenTo(getGoal, stopAt, token)
 	if not root then
 		return false
 	end
+	local startMap = Core.Data and Core.Data.Map
 	local speed = CONFIG.TweenSpeeds[S.tweenSpeedIndex] or 250
 	setNoclip(true)
 	tweenActiveSince = os.clock()
@@ -784,6 +785,9 @@ local function tweenTo(getGoal, stopAt, token)
 	local arrived = false
 	while token == moveToken and not stopped do
 		local dt = math.min(RunService.Heartbeat:Wait(), 0.05)
+		if Core.Data and Core.Data.Map ~= startMap then
+			break
+		end
 		root = getRoot()
 		local goal = getGoal()
 		if not root or not goal then
@@ -792,6 +796,9 @@ local function tweenTo(getGoal, stopAt, token)
 		local pos = root.Position
 		local toGoal = goal - pos
 		local dist = toGoal.Magnitude
+		if dist > 1500 then
+			break -- never glide across the void into another map
+		end
 		if dist <= stopAt then
 			arrived = true
 			break
@@ -1516,7 +1523,8 @@ local function restoreDefault()
 	S.modeOverride = nil
 	setFarm(false)
 	cancelMovement()
-	if home then
+	local wantReturn = snap and (snap.farm or snap.autoStar)
+	if home and wantReturn then
 		if Core.Data.Map ~= home.map then
 			S.trialStatus = "Returning to " .. home.map
 			Bridge:FireServer("General", "Portal", "Teleport", home.map)
@@ -1525,10 +1533,13 @@ local function restoreDefault()
 			end, 20)
 			task.wait(1.5)
 		end
-		S.trialStatus = "Going back to saved spot"
-		moveTo(function()
-			return home.pos
-		end, 4)
+		local r = getRoot()
+		if Core.Data.Map == home.map and r and (home.pos - r.Position).Magnitude < 1200 then
+			S.trialStatus = "Going back to saved spot"
+			moveTo(function()
+				return home.pos
+			end, 4)
+		end
 	end
 	if snap then
 		S.starAttack, S.autoCollect = snap.starAttack, snap.autoCollect
@@ -2137,6 +2148,9 @@ do
 		end
 		if not on then
 			S.secretQuestStatus = "Off"
+			if S.modeOverride == "SecretQuest" then
+				cancelMovement()
+			end
 		end
 		ensureScheduler()
 	end

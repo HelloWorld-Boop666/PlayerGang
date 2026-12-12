@@ -125,9 +125,12 @@ local S = {
 	teams = {}, -- hub teams: { { name = "Money", ids = { guid, ... } }, ... } (saved in the hub config)
 	-- per mode: base team while farming, switch team once the target's HP% <= pct (0 = off)
 	modeTeams = { Farm = {}, Summon = {}, Trial = {}, Quest = {} },
-	modeOrder = { "Trial", "Passive", "Incubator", "Quest", "Summon", "Farm" }, -- priority, first = most important (Summon = Auto Star, Farm = Auto Farm)
+	modeOrder = { "Trial", "Passive", "Incubator", "SecretQuest", "Quest", "Summon", "Farm" }, -- priority, first = most important (Summon = Auto Star, Farm = Auto Farm)
 	questMoveMode = "Walk", -- Walk | Tween
 	questStatus = "Off",
+	secretQuest = false,
+	secretQuestId = "Secret_SlayerVillage", -- default: Tanjiro Quest (Slayer Village)
+	secretQuestStatus = "Off",
 	questDifficult = nil, -- tier the active quest step asks for (set by the Quest mode)
 	questEnemy = nil,
 	modeOverride = nil, -- name of the gamemode in control (scheduler); forces auto click + auto collect
@@ -292,7 +295,7 @@ local function passesFilters(enemy)
 	if trialFarming() then
 		return true -- inside a trial every mob counts; the trial target mode decides
 	end
-	if S.modeOverride == "Quest" then
+	if S.modeOverride == "Quest" or S.modeOverride == "SecretQuest" then
 		if not S.questDifficult then
 			return false
 		end
@@ -911,7 +914,7 @@ local function moveTo(getGoal, stopAt)
 		if mode == "Tween" then
 			return teleportTo(getGoal, stopAt, token)
 		end
-	elseif S.modeOverride == "Quest" then
+	elseif S.modeOverride == "Quest" or S.modeOverride == "SecretQuest" then
 		mode = S.questMoveMode
 	elseif S.modeOverride == "Passive" then
 		mode = "Walk"
@@ -2070,6 +2073,176 @@ local function setAutoQuest(on)
 end
 
 ------------------------------------------------------------------------------
+-- Mode: Secret Quest (One-Time, e.g. Tanjiro Quest in Slayer Village -> 100 Kokushibo -> 100 Gems)
+-- Uses Core.Shared.Missions.List ("Secret_*") and Bridge("General","Quests","AcceptMission", id).
+-- Runs once until Done == true, then turns itself off automatically.
+------------------------------------------------------------------------------
+do
+	local secretOn = false
+	local function secretList()
+		local out = {}
+		local missions = Core.Shared and Core.Shared.Missions and Core.Shared.Missions.List
+		local maps = Core.Shared and Core.Shared.Maps or {}
+		if type(missions) == "table" then
+			for id, def in pairs(missions) do
+				if type(id) == "string" and id:sub(1, 7) == "Secret_" and type(def) == "table" then
+					local mDef = maps[def.Map]
+					table.insert(out, {
+						id = id,
+						def = def,
+						index = type(mDef) == "table" and tonumber(mDef.Index) or 999,
+					})
+				end
+			end
+		end
+		table.sort(out, function(a, b)
+			if a.index ~= b.index then
+				return a.index < b.index
+			end
+			return a.id < b.id
+		end)
+		return out
+	end
+	S._secretQuestList = secretList
+
+	local function secretTarget()
+		local missions = Core.Shared and Core.Shared.Missions and Core.Shared.Missions.List
+		local id = S.secretQuestId or "Secret_SlayerVillage"
+		local def = type(missions) == "table" and missions[id] or nil
+		if type(def) ~= "table" then
+			return nil
+		end
+		local all = type(Core.Data and Core.Data.Missions) == "table" and Core.Data.Missions or {}
+		local state = type(all[id]) == "table" and all[id] or nil
+		if state and state.Done then
+			return nil, def, state, true
+		end
+		return { id = id, def = def, state = state }, def, state, false
+	end
+
+	local function secretExit()
+		secretOn = false
+		S.questDifficult, S.questEnemy = nil, nil
+		setFarm(false)
+		cancelMovement()
+	end
+
+	function S._setSecretQuest(on)
+		S.secretQuest = on
+		if on and S._ensureModeOrder then
+			S._ensureModeOrder()
+		end
+		if not on then
+			S.secretQuestStatus = "Off"
+		end
+		ensureScheduler()
+	end
+
+	registerMode({
+		name = "SecretQuest",
+		priority = 11,
+		enabled = function()
+			return S.secretQuest == true
+		end,
+		isInside = function()
+			return secretOn
+		end,
+		isAvailable = function()
+			local q, def, _, done = secretTarget()
+			if done then
+				S.secretQuestStatus = (def and def.NPC or "Secret") .. ": Done! (auto-off)"
+				S.secretQuest = false
+				return false
+			end
+			return q ~= nil
+		end,
+		status = function()
+			return "SecretQuest: " .. tostring(S.secretQuestStatus)
+		end,
+		join = function()
+			secretOn = true
+			return true
+		end,
+		step = function()
+			local q, def, _, done = secretTarget()
+			if done then
+				S.secretQuestStatus = (def and def.NPC or "Secret") .. ": Completed! (auto-off)"
+				S.secretQuest = false
+				secretExit()
+				return
+			end
+			if not q then
+				S.secretQuestStatus = "Secret quest not found"
+				S.secretQuest = false
+				secretExit()
+				return
+			end
+			local unlocked = type(Core.Data and Core.Data.Maps_Unlocked) == "table" and Core.Data.Maps_Unlocked or {}
+			if not unlocked[q.def.Map] then
+				S.secretQuestStatus = "Map locked: " .. tostring(q.def.Map)
+				S.secretQuest = false
+				secretExit()
+				return
+			end
+			local npcName = tostring(q.def.NPC or q.id)
+			if Core.Data.Map ~= q.def.Map then
+				setFarm(false)
+				S.secretQuestStatus = npcName .. ": teleporting to " .. tostring(q.def.Map)
+				Bridge:FireServer("General", "Portal", "Teleport", q.def.Map)
+				waitUntil(function()
+					return Core.Data.Map == q.def.Map
+				end, 20)
+				task.wait(1.5)
+				return
+			end
+			if not q.state then
+				setFarm(false)
+				S.secretQuestStatus = npcName .. ": accepting quest..."
+				local interact = workspace.Server and workspace.Server:FindFirstChild("Interact")
+				local mapFolder = interact and interact:FindFirstChild(q.def.Map)
+				local spot = mapFolder and mapFolder:FindFirstChild(tostring(q.def.Interact or q.id))
+				if spot then
+					moveTo(function()
+						return spot.Position
+					end, 6)
+				end
+				Bridge:FireServer("General", "Quests", "AcceptMission", q.id)
+				waitUntil(function()
+					return type(Core.Data.Missions) == "table" and type(Core.Data.Missions[q.id]) == "table"
+				end, 5)
+				return
+			end
+			local req = type(q.def.Requirements) == "table" and q.def.Requirements[1] or nil
+			local need = tonumber(req and req.Amount) or 100
+			local kills = tonumber(q.state.Kills) or 0
+			local enemyName = tostring(req and req.Short or "Secret")
+			if kills >= need and not q.state.Done then
+				setFarm(false)
+				S.secretQuestStatus = npcName .. ": turning in quest..."
+				local interact = workspace.Server and workspace.Server:FindFirstChild("Interact")
+				local mapFolder = interact and interact:FindFirstChild(q.def.Map)
+				local spot = mapFolder and mapFolder:FindFirstChild(tostring(q.def.Interact or q.id))
+				if spot then
+					moveTo(function()
+						return spot.Position
+					end, 6)
+				end
+				Bridge:FireServer("General", "Quests", "AcceptMission", q.id)
+				task.wait(1)
+				return
+			end
+			S.questDifficult = tostring(req and req.Difficult or "Secret")
+			S.questEnemy = enemyName
+			S.secretQuestStatus = string.format("%s (%s): %d/%d %s", npcName, tostring(q.def.Map), math.min(kills, need), need, enemyName)
+			if not S.farm then
+				setFarm(true)
+			end
+		end,
+		exit = secretExit,
+	})
+end
+
+------------------------------------------------------------------------------
 -- Mode: Auto Passive (712). Roll: Bridge ("General","Passives","Roll", shadowGuid, slot, nil) -> one roll,
 -- server answers OnClientEvent ("UserInterface","Passives","Rolled", guid, slot, passiveName).
 -- Only accepted while Data.Map == "Ninja Village" (machine: Server.Interact["Ninja Village"].Passives):
@@ -2580,6 +2753,12 @@ local function activeTeamMode()
 		return "Trial"
 	elseif o == "Quest" then
 		return "Quest"
+	elseif o == "SecretQuest" then
+		local qCfg = S.modeTeams and S.modeTeams.Quest
+		if qCfg and (qCfg.base or qCfg.switch) then
+			return "Quest"
+		end
+		return "Farm"
 	elseif o then
 		return nil
 	end
@@ -4255,6 +4434,87 @@ table.insert(refreshers, function()
 end)
 Teams.modeTeamBlock(farmPage, "Quest")
 
+section(farmPage, "Secret Quest (One-Time)")
+do
+	toggle(farmPage, "Auto Secret Quest (1x, auto-off)", function()
+		return S.secretQuest == true
+	end, function(v)
+		if S._setSecretQuest then
+			S._setSecretQuest(v)
+		end
+	end)
+	local function secretLabel(id)
+		local missions = Core.Shared and Core.Shared.Missions and Core.Shared.Missions.List
+		local def = type(missions) == "table" and missions[id] or nil
+		if not def then
+			return tostring(id)
+		end
+		local all = type(Core.Data and Core.Data.Missions) == "table" and Core.Data.Missions or {}
+		local st = type(all[id]) == "table" and all[id] or nil
+		local req = type(def.Requirements) == "table" and def.Requirements[1] or nil
+		local tag = st and st.Done and " [DONE]" or (st and string.format(" [%d/%d]", tonumber(st.Kills) or 0, tonumber(req and req.Amount) or 100) or "")
+		return string.format("%s - %s (%s)%s", tostring(def.NPC or id), tostring(def.Map or "?"), tostring(req and req.Short or "Secret"), tag)
+	end
+	local secretListOpen = false
+	local secretListFrame = make("Frame", {
+		Size = UDim2.new(1, 0, 0, 0),
+		AutomaticSize = Enum.AutomaticSize.Y,
+		BackgroundColor3 = T.Field,
+		BorderSizePixel = 0,
+		Visible = false,
+		LayoutOrder = nextOrder() + 1,
+		ZIndex = 2,
+		Parent = farmPage,
+	}, {
+		corner(4),
+		stroke(T.Stroke, 1, 0),
+		make("UIListLayout", { Padding = UDim.new(0, 3), SortOrder = Enum.SortOrder.LayoutOrder }),
+		make("UIPadding", { PaddingTop = UDim.new(0, 6), PaddingBottom = UDim.new(0, 6), PaddingLeft = UDim.new(0, 6), PaddingRight = UDim.new(0, 6) }),
+	})
+	local secretItemBtns = {}
+	local _, secretPickBtn = button(farmPage, "Secret quest", function()
+		secretListOpen = not secretListOpen
+		secretListFrame.Visible = secretListOpen
+	end)
+	-- ensure list appears right after the toggle button
+	secretListFrame.LayoutOrder = nextOrder()
+	for idx, item in ipairs(S._secretQuestList and S._secretQuestList() or {}) do
+		local id = item.id
+		local b = make("TextButton", {
+			Size = UDim2.new(1, 0, 0, 26),
+			BackgroundColor3 = T.Tint,
+			BackgroundTransparency = 1,
+			AutoButtonColor = false,
+			Font = Enum.Font.GothamMedium,
+			TextSize = 13,
+			TextXAlignment = Enum.TextXAlignment.Left,
+			TextColor3 = T.Text,
+			Text = "  " .. secretLabel(id),
+			LayoutOrder = idx,
+			ZIndex = 3,
+			Parent = secretListFrame,
+		}, { corner(4) })
+		table.insert(connections, b.MouseButton1Click:Connect(function()
+			S.secretQuestId = id
+			secretListOpen = false
+			secretListFrame.Visible = false
+		end))
+		table.insert(secretItemBtns, { id = id, btn = b })
+	end
+	local secretInfo = info(farmPage, 24)
+	table.insert(refreshers, function()
+		local arrow = secretListOpen and " ▲" or " ▼"
+		secretPickBtn.Text = "Quest: " .. secretLabel(S.secretQuestId or "Secret_SlayerVillage") .. arrow
+		for _, entry in ipairs(secretItemBtns) do
+			local on = (S.secretQuestId or "Secret_SlayerVillage") == entry.id
+			entry.btn.BackgroundTransparency = on and 0 or 1
+			entry.btn.TextColor3 = on and T.Accent or T.Text
+			entry.btn.Text = (on and "▶ " or "   ") .. secretLabel(entry.id)
+		end
+		secretInfo.Text = "secret: " .. (S.secretQuest and tostring(S.secretQuestStatus) or "off")
+	end)
+end
+
 -- Picker overlay
 mobsPicker = {}
 do
@@ -5770,7 +6030,7 @@ do
 			order[i], order[j] = order[j], order[i]
 		end
 	end
-	for i = 1, 6 do
+	for i = 1, 7 do
 		local r = row(miscPage, 30)
 		boxify(r)
 		local l = rowLabel(r, "", 0.7)
@@ -6038,7 +6298,7 @@ end
 ------------------------------------------------------------------------------
 local CONFIG_FILE = "ephs_hub_config.json"
 local SAVE_KEYS = { "farm", "moveMode", "tweenSpeedIndex", "targetMode", "autoCollect", "prioritizeEnchanted", "autoStar", "starAttack",
-	"starMulti", "starIntervalIndex", "antiAfk", "afkRenderOff", "fpsCap", "autoTrial", "trialTarget", "trialMoveMode", "trialLeaveRoom", "autoQuest", "questMoveMode", "shadowBoost",
+	"starMulti", "starIntervalIndex", "antiAfk", "afkRenderOff", "fpsCap", "autoTrial", "trialTarget", "trialMoveMode", "trialLeaveRoom", "autoQuest", "questMoveMode", "secretQuestId", "shadowBoost",
 	"autoPassive", "passiveShadow", "passiveTargets", "passiveMoveMode", "modeOrder", "starWorld", "teams", "modeTeams", "incubatorMoveMode", "passiveTeam", "mobVariants",
 	"potionPity", "potionPityAt", "potionPityItem", "potionPityTier", "walkSpeedOn", "walkSpeed",
 	"autoClaimAch", "autoSpinWheel", "autoMerchant", "merchantItem" }
@@ -6129,19 +6389,21 @@ do
 	if S._applyFpsCap then
 		S._applyFpsCap()
 	end
-	-- keep every mode in the priority list even if an older config saved fewer
-	if type(S.modeOrder) ~= "table" then
-		S.modeOrder = {}
-	end
-	-- a missing mode goes right after the one listed before it in the default order (Incubator after
-	-- Passive), not at the bottom: below Summon/Farm it would be blocked forever
-	local DEFAULT_ORDER = { "Trial", "Passive", "Incubator", "Quest", "Summon", "Farm" }
-	for i, name in ipairs(DEFAULT_ORDER) do
-		if not table.find(S.modeOrder, name) then
-			local prev = i > 1 and table.find(S.modeOrder, DEFAULT_ORDER[i - 1])
-			table.insert(S.modeOrder, prev and prev + 1 or 1, name)
+	function S._ensureModeOrder()
+		if type(S.modeOrder) ~= "table" then
+			S.modeOrder = {}
+		end
+		-- a missing mode goes right after the one listed before it in the default order (Incubator after
+		-- Passive), not at the bottom: below Summon/Farm it would be blocked forever
+		local DEFAULT_ORDER = { "Trial", "Passive", "Incubator", "SecretQuest", "Quest", "Summon", "Farm" }
+		for i, name in ipairs(DEFAULT_ORDER) do
+			if not table.find(S.modeOrder, name) then
+				local prev = i > 1 and table.find(S.modeOrder, DEFAULT_ORDER[i - 1])
+				table.insert(S.modeOrder, prev and prev + 1 or 1, name)
+			end
 		end
 	end
+	S._ensureModeOrder()
 	if type(S.passiveTargets) ~= "table" then
 		S.passiveTargets = {}
 	end
@@ -6275,6 +6537,9 @@ end
 			if type(S[t]) ~= "table" then
 				S[t] = {}
 			end
+		end
+		if S._ensureModeOrder then
+			S._ensureModeOrder()
 		end
 		-- the on/off switches go through their setters so loops start and stop properly
 		for k, setter in pairs(TOGGLES) do

@@ -116,6 +116,8 @@ local S = {
 	raidBuyOnMassive = false, -- if Massive Raid opens with 0 tickets, buy 1 from Trial Merchant (100 Trial Shards)
 	raidWorlds = {}, -- [worldName] = true; empty = all worlds
 	raidStatus = "Off",
+	raidLastReward = nil,
+	_raidSwapping = false,
 	autoQuest = false,
 	clickInterval = 0.03, -- fastest that pays off (712): every frame (~64/s) dealt no more damage than 0.03 s (~26/s)
 	remoteStar = false, -- (toggle removed from the UI; always off, not saved)
@@ -3200,6 +3202,7 @@ end
 local finishing = nil -- target being finished with the switch team (HP% mode)
 local rewardHold = nil -- { team, at, coins }
 local deathSwap = nil -- { team, at }: on-death mode, drops wait for the switch team
+local raidTrack = { idx = nil, shardKey = nil, before = nil, armed = false, validated = false }
 local pendingDrops = {}
 local dropOrigins = {} -- [dropId] = info from Drops/Create (so gateCollect knows the exact mob tier/HP)
 
@@ -3386,7 +3389,75 @@ task.spawn(function()
 				rewardHold = team and { team = team.name, at = os.clock(), coins = Core.Data.Coins } or nil
 				deathSwap = nil
 			end
+		elseif mode == "Raid" and cfg and (cfg.base or cfg.reward) then
+			local srv = workspace:FindFirstChild("Server")
+			local rf = srv and srv:FindFirstChild("Raid")
+			local idx = rf and rf:GetAttribute("Index")
+			local phase = rf and rf:GetAttribute("Phase") or ""
+			local wave = tonumber(rf and rf:GetAttribute("Wave")) or 0
+			local waves = tonumber(rf and rf:GetAttribute("Waves")) or 4
+			local world = rf and rf:GetAttribute("World")
+			local R = Core.Shared and Core.Shared.Raids
+			local shardKey = (R and R.Shards and world) and R.Shards[world] or nil
+			local inv = (Core.Data and Core.Data.Inventory) or {}
+			if idx ~= raidTrack.idx then
+				raidTrack.idx = idx
+				raidTrack.shardKey = shardKey
+				raidTrack.before = shardKey and (tonumber(inv[shardKey]) or 0) or nil
+				raidTrack.armed = false
+				raidTrack.validated = false
+			elseif not raidTrack.shardKey and shardKey then
+				raidTrack.shardKey = shardKey
+				raidTrack.before = tonumber(inv[shardKey]) or 0
+			end
+			-- Find the Raid Boss inside the active Raid folder
+			local boss, bossPct = nil, nil
+			local folder = getEnemiesFolder()
+			if folder then
+				for _, e in ipairs(folder:GetChildren()) do
+					if e:GetAttribute("RaidBoss") then
+						boss = e
+						local hp = tonumber(e:GetAttribute("Health")) or 0
+						local maxHp = tonumber(e:GetAttribute("MaxHealth")) or 0
+						if maxHp > 0 then
+							bossPct = (hp / maxHp) * 100
+						end
+						break
+					end
+				end
+			end
+			-- Arm the Reward team on the final phase (Wave >= Waves, Shield down, Boss HP <= 10%) or Finished
+			if cfg.reward then
+				if phase == "Finished" or (boss and boss:GetAttribute("Shield") ~= true and wave >= waves and bossPct and bossPct <= 10) then
+					raidTrack.armed = true
+				end
+			end
+			local wantName = (raidTrack.armed and cfg.reward) or cfg.base
+			local team = wantName and findTeam(wantName)
+			if raidTrack.armed and team then
+				S._raidSwapping = not teamIsEquipped(team)
+			else
+				S._raidSwapping = false
+			end
+			if team then
+				Teams.status = string.format("Raid: %s%s", team.name, raidTrack.armed and " (REWARD <=10%)" or (bossPct and string.format(" (boss %d%%)", math.floor(bossPct)) or ""))
+				applyTeam(team)
+				if raidTrack.armed and teamIsEquipped(team) then
+					S._raidSwapping = false
+				end
+			else
+				Teams.status = "Raid: no team set"
+			end
+			-- Validate shard gain when Raid finishes
+			if phase == "Finished" and not raidTrack.validated and raidTrack.shardKey and raidTrack.before ~= nil then
+				local cur = tonumber(inv[raidTrack.shardKey]) or raidTrack.before
+				if cur > raidTrack.before then
+					raidTrack.validated = true
+					S.raidLastReward = string.format("+%d %s (%s)", cur - raidTrack.before, tostring(raidTrack.shardKey), team and team.name or "?")
+				end
+			end
 		elseif cfg and (cfg.base or cfg.base2 or cfg.switch) then
+			S._raidSwapping = false
 			local pct = targetHpPct()
 			local at = switchAt(cfg)
 			local wantName = baseTeamFor(cfg)
@@ -3434,6 +3505,7 @@ task.spawn(function()
 				Teams.status = mode .. ": no team set"
 			end
 		else
+			S._raidSwapping = false
 			Teams.status = mode and (mode .. ": no team set") or "Idle"
 		end
 		task.wait(deathSwap and 0.03 or 0.1)
@@ -3684,7 +3756,7 @@ end)
 -- that has a target, every 0.1 s, gave +20..45% damage and faster ult charge in tests.
 task.spawn(function()
 	while not stopped do
-		if S.shadowBoost then
+		if S.shadowBoost and not S._raidSwapping then
 			local server = workspace:FindFirstChild("Server")
 			local root = server and server:FindFirstChild("Shadows")
 			local mine = root and root:FindFirstChild(tostring(LocalPlayer.UserId))
@@ -4565,6 +4637,19 @@ local function modeTeamBlock(page, mode)
 		S.modeTeams[mode] = S.modeTeams[mode] or {}
 		return S.modeTeams[mode]
 	end
+	if mode == "Raid" then
+		teamPicker(page, "Raid team", function()
+			return cfg().base
+		end, function(v)
+			cfg().base = v
+		end)
+		teamPicker(page, "Reward team (Boss <= 10%)", function()
+			return cfg().reward
+		end, function(v)
+			cfg().reward = v
+		end)
+		return
+	end
 	teamPicker(page, "Choose Team Farm", function()
 		return cfg().base
 	end, function(v)
@@ -4881,7 +4966,8 @@ do
 			entry.btn.TextColor3 = on and T.Accent or T.Text
 			entry.btn.Text = (on and "✓ " or "   ") .. entry.world
 		end
-		raidInfo.Text = "raid: " .. (S.autoRaid and tostring(S.raidStatus) or "off")
+		local rew = S.raidLastReward and (" | last: " .. tostring(S.raidLastReward)) or ""
+		raidInfo.Text = "raid: " .. (S.autoRaid and tostring(S.raidStatus) or "off") .. rew
 	end)
 end
 

@@ -130,6 +130,7 @@ local S = {
 	questStatus = "Off",
 	secretQuest = false,
 	secretQuestId = "Secret_SlayerVillage", -- default: Tanjiro Quest (Slayer Village)
+	secretQuestMoveMode = "Tween", -- Walk | Tween
 	secretQuestStatus = "Off",
 	questDifficult = nil, -- tier the active quest step asks for (set by the Quest mode)
 	questEnemy = nil,
@@ -914,7 +915,9 @@ local function moveTo(getGoal, stopAt)
 		if mode == "Tween" then
 			return teleportTo(getGoal, stopAt, token)
 		end
-	elseif S.modeOverride == "Quest" or S.modeOverride == "SecretQuest" then
+	elseif S.modeOverride == "SecretQuest" then
+		mode = S.secretQuestMoveMode == "Walk" and "Walk" or "Tween"
+	elseif S.modeOverride == "Quest" then
 		mode = S.questMoveMode
 	elseif S.modeOverride == "Passive" then
 		mode = "Walk"
@@ -4434,7 +4437,7 @@ table.insert(refreshers, function()
 end)
 Teams.modeTeamBlock(farmPage, "Quest")
 
-section(farmPage, "Secret Quest (One-Time)")
+section(farmPage, "Secret Quest")
 do
 	toggle(farmPage, "Auto Secret Quest (1x, auto-off)", function()
 		return S.secretQuest == true
@@ -4442,6 +4445,11 @@ do
 		if S._setSecretQuest then
 			S._setSecretQuest(v)
 		end
+	end)
+	selector(farmPage, "Secret quest movement", { "Walk", "Tween" }, function()
+		return S.secretQuestMoveMode == "Walk" and "Walk" or "Tween"
+	end, function(v)
+		S.secretQuestMoveMode = v
 	end)
 	local function secretLabel(id)
 		local missions = Core.Shared and Core.Shared.Missions and Core.Shared.Missions.List
@@ -6298,7 +6306,7 @@ end
 ------------------------------------------------------------------------------
 local CONFIG_FILE = "ephs_hub_config.json"
 local SAVE_KEYS = { "farm", "moveMode", "tweenSpeedIndex", "targetMode", "autoCollect", "prioritizeEnchanted", "autoStar", "starAttack",
-	"starMulti", "starIntervalIndex", "antiAfk", "afkRenderOff", "fpsCap", "autoTrial", "trialTarget", "trialMoveMode", "trialLeaveRoom", "autoQuest", "questMoveMode", "secretQuestId", "shadowBoost",
+	"starMulti", "starIntervalIndex", "antiAfk", "afkRenderOff", "fpsCap", "autoTrial", "trialTarget", "trialMoveMode", "trialLeaveRoom", "autoQuest", "questMoveMode", "secretQuestId", "secretQuestMoveMode", "shadowBoost",
 	"autoPassive", "passiveShadow", "passiveTargets", "passiveMoveMode", "modeOrder", "starWorld", "teams", "modeTeams", "incubatorMoveMode", "passiveTeam", "mobVariants",
 	"potionPity", "potionPityAt", "potionPityItem", "potionPityTier", "walkSpeedOn", "walkSpeed",
 	"autoClaimAch", "autoSpinWheel", "autoMerchant", "merchantItem" }
